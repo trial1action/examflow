@@ -194,4 +194,2477 @@
         answers: {
           q1: 'Mitochondria',
           q2: 'True',
-          q3
+          q3: 'Oxygen',
+          q4: 'False',
+          q5: 'Chloroplast'
+        },
+        questionScores: { q1: 2, q2: 2, q3: 0, q4: 2, q5: 0 },
+        earnedPoints: 6,
+        totalPoints: 10,
+        percentage: 60,
+        passed: false,
+        timeTakenSeconds: 412,
+        submittedAt: Date.now() - 3600000 * 3
+      },
+      {
+        id: 'sub_sample_3',
+        examId: 'exam_dig_202',
+        examTitle: 'Digital Literacy Basics',
+        examCode: 'DIG202',
+        studentName: 'Sofia Chen',
+        studentEmail: 'sofia.chen@student.edu',
+        studentSection: 'Section A',
+        enteredExamCode: 'DIG202',
+        answers: {
+          dq1: 'The connection between browser and server is encrypted',
+          dq2: 'True',
+          dq3: 'Google Drive',
+          dq4: 'Uniform Resource Locator'
+        },
+        questionScores: { dq1: 2, dq2: 2, dq3: 2, dq4: 4 },
+        earnedPoints: 10,
+        totalPoints: 10,
+        percentage: 100,
+        passed: true,
+        timeTakenSeconds: 158,
+        submittedAt: Date.now() - 3600000 * 1
+      }
+    ];
+
+    // =========================================================================
+    // 2. APPLICATION STATE & FIREBASE SETUP
+    // =========================================================================
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'examflow-default';
+    let db = null;
+    let auth = null;
+    let currentUser = null;
+    let useFirebase = false;
+
+    const state = {
+      mode: 'student', // 'student' | 'teacher'
+      teacherUnlocked: false,
+      teacherTab: 'exams', // 'exams' | 'responses' | 'settings'
+      exams: [],
+      submissions: [],
+      settings: {
+        passcode: '1234',
+        webhookUrl: 'https://script.google.com/macros/s/AKfycbwtuYzlkYnTrlSgSKlvvN7NhXbN2QpxNk8G2huUSABBNS_Gs_AC8uCAGHyEasPfNuE1aA/exec'
+      },
+      // Student Portal State
+      studentStep: 'select', // 'select' | 'briefing' | 'taking' | 'submitted'
+      selectedExamId: null,
+      examCodeInput: '',
+      studentName: '',
+      studentEmail: '',
+      studentSection: '',
+      studentExamCode: '',
+      activeExamSession: null, // { exam, answers, flagged, currentIdx, startTime, remainingSeconds, timerInterval }
+      lastSubmission: null,
+      // Teacher Filter State
+      filterExamId: 'all',
+      searchQuery: '',
+      editingExam: null // null or exam object being created/edited
+    };
+
+    // =========================================================================
+    // 3. UTILITY FUNCTIONS
+    // =========================================================================
+    function escapeHtml(str) {
+      if (str === null || str === undefined) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+    }
+
+    function formatTime(seconds) {
+      const s = Math.max(0, Math.floor(seconds));
+      const mins = Math.floor(s / 60);
+      const secs = s % 60;
+      return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    }
+
+    function formatDate(ts) {
+      if (!ts) return '—';
+      return new Date(ts).toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+    }
+
+    function isValidEmail(email) {
+      return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+    }
+
+    function generateId(prefix = 'id') {
+      return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    }
+
+    function showToast(message, type = 'success') {
+      const container = document.getElementById('toast-container');
+      const colors = {
+        success: 'bg-emerald-600 text-white',
+        error: 'bg-rose-600 text-white',
+        info: 'bg-indigo-600 text-white',
+        warning: 'bg-amber-500 text-white'
+      };
+      const icons = {
+        success: 'check-circle-2',
+        error: 'alert-circle',
+        info: 'info',
+        warning: 'alert-triangle'
+      };
+
+      const toast = document.createElement('div');
+      toast.className = `pointer-events-auto toast-enter flex items-center gap-2.5 px-4 py-3 rounded-xl shadow-lg text-sm font-medium ${colors[type] || colors.info}`;
+      toast.innerHTML = `
+        <i data-lucide="${icons[type] || 'info'}" class="w-4 h-4 shrink-0"></i>
+        <span class="flex-1">${escapeHtml(message)}</span>
+      `;
+      container.appendChild(toast);
+      lucide.createIcons({ nodes: [toast] });
+
+      setTimeout(() => {
+        toast.style.opacity = '0';
+        toast.style.transform = 'translateX(100%)';
+        toast.style.transition = 'all 0.25s ease-in';
+        setTimeout(() => toast.remove(), 260);
+      }, 3500);
+    }
+
+    function copyToClipboard(text) {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.left = '-9999px';
+      textarea.style.top = '0';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      let success = false;
+      try {
+        success = document.execCommand('copy');
+      } catch (e) {
+        success = false;
+      }
+      document.body.removeChild(textarea);
+      return success;
+    }
+
+    function openModal(htmlContent, maxWidthClass = 'max-w-2xl') {
+      const backdrop = document.getElementById('modal-backdrop');
+      const content = document.getElementById('modal-content');
+      content.className = `bg-white rounded-2xl shadow-2xl border border-slate-200 w-full ${maxWidthClass} max-h-[90vh] flex flex-col overflow-hidden my-auto`;
+      content.innerHTML = htmlContent;
+      backdrop.classList.remove('hidden');
+      backdrop.classList.add('flex');
+      lucide.createIcons({ nodes: [content] });
+    }
+
+    function closeModal() {
+      const backdrop = document.getElementById('modal-backdrop');
+      backdrop.classList.add('hidden');
+      backdrop.classList.remove('flex');
+      document.getElementById('modal-content').innerHTML = '';
+    }
+
+    // Close modal when clicking backdrop
+    document.getElementById('modal-backdrop').addEventListener('click', (e) => {
+      if (e.target.id === 'modal-backdrop') closeModal();
+    });
+
+    // Close lightbox on Escape key
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeImageZoom();
+    });
+
+    function openImageZoom(src) {
+      if (!src) return;
+      const box = document.getElementById('image-lightbox');
+      const img = document.getElementById('image-lightbox-img');
+      if (!box || !img) return;
+      img.src = src;
+      box.classList.remove('hidden');
+      box.classList.add('flex');
+      lucide.createIcons({ nodes: [box] });
+    }
+
+    function closeImageZoom() {
+      const box = document.getElementById('image-lightbox');
+      const img = document.getElementById('image-lightbox-img');
+      if (!box) return;
+      box.classList.add('hidden');
+      box.classList.remove('flex');
+      if (img) img.removeAttribute('src');
+    }
+
+    function compressImageFile(file, maxDim = 1200, quality = 0.82) {
+      return new Promise((resolve, reject) => {
+        if (!file || !file.type.startsWith('image/')) {
+          reject(new Error('Please select a valid image file (JPG, PNG, WebP, or GIF).'));
+          return;
+        }
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Failed to read image file.'));
+        reader.onload = () => {
+          const img = new Image();
+          img.onerror = () => reject(new Error('Could not decode image file.'));
+          img.onload = () => {
+            let w = img.naturalWidth || img.width;
+            let h = img.naturalHeight || img.height;
+            if (w > maxDim || h > maxDim) {
+              if (w >= h) {
+                h = Math.round((h * maxDim) / w);
+                w = maxDim;
+              } else {
+                w = Math.round((w * maxDim) / h);
+                h = maxDim;
+              }
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, w, h);
+            ctx.drawImage(img, 0, 0, w, h);
+            resolve(canvas.toDataURL('image/jpeg', quality));
+          };
+          img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    // =========================================================================
+    // 4. DATA PERSISTENCE LAYER (Firestore + LocalStorage / Published Data)
+    // =========================================================================
+    const LOCAL_STORAGE_KEY = 'examflow_local_v1';
+    let currentPublishedAt = 0;
+
+    function saveLocalState() {
+      if (useFirebase) return;
+      try {
+        const payload = {
+          publishedAt: currentPublishedAt,
+          exams: state.exams,
+          submissions: state.submissions,
+          settings: state.settings
+        };
+        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(payload));
+      } catch (e) {
+        console.warn('LocalStorage quota reached:', e);
+        showToast('Browser storage is full — click "Download index.html" to save all photos safely.', 'warning');
+      }
+    }
+
+    function loadLocalData() {
+      const published = window.__EXAMFLOW_PUBLISHED_DATA__;
+      let saved = null;
+      try {
+        const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
+        if (raw) saved = JSON.parse(raw);
+      } catch (e) {
+        saved = null;
+      }
+
+      if (published && Array.isArray(published.exams)) {
+        const pubTime = Number(published.publishedAt) || 1;
+        const savedTime = Number(saved?.publishedAt) || 0;
+        if (!saved || pubTime > savedTime) {
+          currentPublishedAt = pubTime;
+          state.exams = structuredClone(published.exams);
+          state.submissions = [];
+          if (published.settings) {
+            state.settings = {
+              passcode: published.settings.passcode || '1234',
+              webhookUrl: published.settings.webhookUrl || ''
+            };
+          }
+          saveLocalState();
+          return;
+        }
+      }
+
+      if (saved && Array.isArray(saved.exams)) {
+        currentPublishedAt = Number(saved.publishedAt) || 0;
+        state.exams = saved.exams;
+        state.submissions = Array.isArray(saved.submissions) ? saved.submissions : [];
+        if (saved.settings) {
+          state.settings = {
+            passcode: saved.settings.passcode || '1234',
+            webhookUrl: saved.settings.webhookUrl || published?.settings?.webhookUrl || ''
+          };
+        }
+        return;
+      }
+
+      state.exams = structuredClone(SEED_EXAMS);
+      state.submissions = structuredClone(SEED_SUBMISSIONS);
+    }
+
+    async function initDataLayer() {
+      try {
+        if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+          const firebaseConfig = JSON.parse(__firebase_config);
+          const firebaseApp = initializeApp(firebaseConfig);
+          db = getFirestore(firebaseApp);
+          auth = getAuth(firebaseApp);
+          useFirebase = true;
+
+          // RULE 3: Authenticate FIRST before any Firestore queries
+          if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+            await signInWithCustomToken(auth, __initial_auth_token);
+          } else {
+            await signInAnonymously(auth);
+          }
+
+          currentUser = auth.currentUser;
+          await seedDatabaseIfEmpty();
+          subscribeToFirestore();
+        } else {
+          // Graceful local fallback if Firebase config is absent
+          useFirebase = false;
+          loadLocalData();
+          finishLoading();
+        }
+      } catch (err) {
+        console.error('Firebase init failed, falling back to local mode:', err);
+        useFirebase = false;
+        loadLocalData();
+        finishLoading();
+      }
+    }
+
+    async function seedDatabaseIfEmpty() {
+      if (!useFirebase || !currentUser) return;
+      const examsRef = collection(db, 'artifacts', appId, 'public', 'data', 'exams');
+      const snap = await getDocs(examsRef);
+      if (snap.empty) {
+        for (const exam of SEED_EXAMS) {
+          await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'exams', exam.id), exam);
+        }
+        for (const sub of SEED_SUBMISSIONS) {
+          await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'submissions', sub.id), sub);
+        }
+        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'platform'), {
+          passcode: '1234',
+          webhookUrl: ''
+        });
+      }
+    }
+
+    function subscribeToFirestore() {
+      if (!useFirebase || !currentUser) return;
+
+      let examsLoaded = false;
+      let subsLoaded = false;
+
+      const checkReady = () => {
+        if (examsLoaded && subsLoaded) {
+          finishLoading();
+        }
+      };
+
+      // Subscribe to Exams (RULE 1 & RULE 2: Strict path, no complex queries)
+      onSnapshot(
+        collection(db, 'artifacts', appId, 'public', 'data', 'exams'),
+        (snapshot) => {
+          state.exams = snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
+            .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          examsLoaded = true;
+          checkReady();
+          if (!state.activeExamSession) render();
+        },
+        (error) => {
+          console.error('Exams listener error:', error);
+          showToast('Error syncing exams', 'error');
+        }
+      );
+
+      // Subscribe to Submissions
+      onSnapshot(
+        collection(db, 'artifacts', appId, 'public', 'data', 'submissions'),
+        (snapshot) => {
+          state.submissions = snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
+            .sort((a, b) => (b.submittedAt || 0) - (a.submittedAt || 0));
+          subsLoaded = true;
+          checkReady();
+          if (!state.activeExamSession) render();
+        },
+        (error) => {
+          console.error('Submissions listener error:', error);
+          showToast('Error syncing submissions', 'error');
+        }
+      );
+
+      // Subscribe to Settings
+      onSnapshot(
+        doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'platform'),
+        (docSnap) => {
+          if (docSnap.exists()) {
+            const data = docSnap.data();
+            state.settings.passcode = data.passcode || '1234';
+            state.settings.webhookUrl = data.webhookUrl || '';
+          }
+        },
+        (error) => {
+          console.error('Settings listener error:', error);
+        }
+      );
+    }
+
+    function finishLoading() {
+      document.getElementById('loading-view').classList.add('hidden');
+      document.getElementById('view-container').classList.remove('hidden');
+      render();
+    }
+
+    // CRUD Helpers
+    async function saveExamToDb(exam) {
+      if (useFirebase && currentUser) {
+        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'exams', exam.id), exam);
+      } else {
+        const idx = state.exams.findIndex(e => e.id === exam.id);
+        if (idx >= 0) state.exams[idx] = exam;
+        else state.exams.unshift(exam);
+        saveLocalState();
+        render();
+      }
+    }
+
+    async function deleteExamFromDb(examId) {
+      if (useFirebase && currentUser) {
+        await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'exams', examId));
+      } else {
+        state.exams = state.exams.filter(e => e.id !== examId);
+        saveLocalState();
+        render();
+      }
+    }
+
+    async function saveSubmissionToDb(submission) {
+      if (useFirebase && currentUser) {
+        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'submissions', submission.id), submission);
+      } else {
+        const idx = state.submissions.findIndex(s => s.id === submission.id);
+        if (idx >= 0) state.submissions[idx] = submission;
+        else state.submissions.unshift(submission);
+        saveLocalState();
+        render();
+      }
+    }
+
+    async function deleteSubmissionFromDb(subId) {
+      if (useFirebase && currentUser) {
+        await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'submissions', subId));
+      } else {
+        state.submissions = state.submissions.filter(s => s.id !== subId);
+        saveLocalState();
+        render();
+      }
+    }
+
+    async function saveSettingsToDb(newSettings) {
+      state.settings = { ...state.settings, ...newSettings };
+      if (useFirebase && currentUser) {
+        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'platform'), state.settings);
+      } else {
+        saveLocalState();
+      }
+    }
+
+    // =========================================================================
+    // 5. MAIN RENDER CONTROLLER
+    // =========================================================================
+    function render() {
+      // Update header active buttons
+      const studentBtn = document.getElementById('nav-student-btn');
+      const teacherBtn = document.getElementById('nav-teacher-btn');
+
+      if (state.mode === 'student') {
+        studentBtn.className = 'flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-sm font-semibold transition-all bg-white text-indigo-600 shadow-sm';
+        teacherBtn.className = 'flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-sm font-semibold transition-all text-slate-600 hover:text-slate-900';
+      } else {
+        teacherBtn.className = 'flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-sm font-semibold transition-all bg-white text-indigo-600 shadow-sm';
+        studentBtn.className = 'flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-sm font-semibold transition-all text-slate-600 hover:text-slate-900';
+      }
+
+      const container = document.getElementById('view-container');
+
+      if (state.mode === 'student') {
+        if (state.studentStep === 'select') container.innerHTML = renderStudentSelect();
+        else if (state.studentStep === 'briefing') container.innerHTML = renderStudentBriefing();
+        else if (state.studentStep === 'taking') container.innerHTML = renderStudentExamInterface();
+        else if (state.studentStep === 'submitted') container.innerHTML = renderStudentSubmitted();
+      } else {
+        if (!state.teacherUnlocked) {
+          container.innerHTML = renderTeacherLogin();
+        } else {
+          container.innerHTML = renderTeacherDashboard();
+        }
+      }
+
+      lucide.createIcons({ nodes: [container] });
+    }
+
+    // =========================================================================
+    // 6. STUDENT PORTAL VIEWS
+    // =========================================================================
+    function renderStudentSelect() {
+      const activeExams = state.exams.filter(e => e.active);
+      const selectedExam = activeExams.find(e => e.id === state.selectedExamId) || null;
+
+      return `
+        <div class="max-w-5xl mx-auto">
+          <!-- Hero Banner -->
+          <div class="bg-gradient-to-br from-indigo-600 to-blue-700 rounded-2xl p-6 sm:p-8 text-white shadow-md mb-8">
+            <div class="flex flex-col md:flex-row md:items-center justify-between gap-6">
+              <div>
+                <h1 class="text-2xl sm:text-3xl font-extrabold tracking-tight">Student Exam Portal</h1>
+                <p class="text-indigo-100 mt-1.5 text-sm sm:text-base max-w-xl">
+                  Select an active exam below, provide your name, email, section, and exam code, and begin your timed assessment.
+                </p>
+              </div>
+              <!-- Quick Exam Code Lookup -->
+              <div class="bg-white/10 backdrop-blur-xs p-3 rounded-xl border border-white/20 w-full md:w-72 shrink-0">
+                <label class="block text-xs font-semibold uppercase tracking-wider text-indigo-100 mb-1.5">Have an Exam Code?</label>
+                <div class="flex gap-2">
+                  <input id="quick-code-input" type="text" placeholder="e.g. BIO101" value="${escapeHtml(state.examCodeInput)}"
+                    class="w-full px-3 py-2 rounded-lg bg-white text-slate-900 text-sm font-semibold uppercase placeholder:normal-case placeholder:font-normal focus:outline-none focus:ring-2 focus:ring-indigo-300" />
+                  <button onclick="app.findExamByCode()" class="px-3.5 py-2 bg-indigo-900 hover:bg-indigo-950 text-white rounded-lg text-sm font-semibold transition shrink-0">
+                    Find
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-8">
+            <!-- Left: Available Exams List -->
+            <div class="lg:col-span-7 space-y-4">
+              <div class="flex items-center justify-between">
+                <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
+                  <i data-lucide="file-text" class="w-5 h-5 text-indigo-600"></i>
+                  Available Active Exams (${activeExams.length})
+                </h2>
+              </div>
+
+              ${activeExams.length === 0 ? `
+                <div class="bg-white rounded-2xl border border-slate-200 p-10 text-center">
+                  <div class="w-12 h-12 rounded-full bg-slate-100 text-slate-400 flex items-center justify-center mx-auto mb-3">
+                    <i data-lucide="inbox" class="w-6 h-6"></i>
+                  </div>
+                  <h3 class="font-semibold text-slate-800">No Active Exams</h3>
+                  <p class="text-sm text-slate-500 mt-1">There are currently no active exams available. Please check back later or contact your teacher.</p>
+                </div>
+              ` : activeExams.map(exam => {
+                const isSelected = state.selectedExamId === exam.id;
+                const totalPts = exam.questions.reduce((acc, q) => acc + (Number(q.points) || 1), 0);
+                return `
+                  <div onclick="app.selectExam('${exam.id}')"
+                    class="cursor-pointer bg-white rounded-2xl p-5 border-2 transition-all ${isSelected ? 'border-indigo-600 ring-4 ring-indigo-50 shadow-md' : 'border-slate-200 hover:border-indigo-300 hover:shadow-xs'}">
+                    <div class="flex items-start justify-between gap-3">
+                      <div>
+                        <div class="flex items-center gap-2 flex-wrap mb-1.5">
+                          <span class="text-xs font-bold px-2.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-100">${escapeHtml(exam.code)}</span>
+                          ${exam.subject ? `<span class="text-xs font-medium px-2.5 py-0.5 rounded-md bg-slate-100 text-slate-600">${escapeHtml(exam.subject)}</span>` : ''}
+                        </div>
+                        <h3 class="text-base font-bold text-slate-900">${escapeHtml(exam.title)}</h3>
+                        <p class="text-sm text-slate-500 mt-1">${escapeHtml(exam.description || 'Complete all questions within the allotted time.')}</p>
+                      </div>
+                      <div class="w-6 h-6 rounded-full border-2 flex items-center justify-center shrink-0 mt-1 ${isSelected ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-slate-300'}">
+                        ${isSelected ? '<i data-lucide="check" class="w-3.5 h-3.5"></i>' : ''}
+                      </div>
+                    </div>
+                    <div class="mt-4 pt-3 border-t border-slate-100 flex flex-wrap items-center gap-4 text-xs font-medium text-slate-600">
+                      <span class="flex items-center gap-1.5"><i data-lucide="clock" class="w-3.5 h-3.5 text-indigo-500"></i> ${exam.timerMinutes} mins</span>
+                      <span class="flex items-center gap-1.5"><i data-lucide="help-circle" class="w-3.5 h-3.5 text-indigo-500"></i> ${exam.questions.length} questions</span>
+                      <span class="flex items-center gap-1.5"><i data-lucide="award" class="w-3.5 h-3.5 text-indigo-500"></i> ${totalPts} pts (Pass: ${exam.passingScore}%)</span>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+
+            <!-- Right: Student Registration Form -->
+            <div class="lg:col-span-5">
+              <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 sticky top-24">
+                <h2 class="text-lg font-bold text-slate-900 mb-1">Student Details</h2>
+                <p class="text-sm text-slate-500 mb-5">Enter your details to proceed to the exam briefing.</p>
+
+                <div class="mb-4 p-3.5 rounded-xl ${selectedExam ? 'bg-indigo-50 border border-indigo-100' : 'bg-slate-50 border border-slate-200'}">
+                  <div class="text-xs font-semibold uppercase tracking-wider ${selectedExam ? 'text-indigo-600' : 'text-slate-400'}">Selected Exam</div>
+                  <div class="text-sm font-bold text-slate-900 mt-0.5">
+                    ${selectedExam ? escapeHtml(selectedExam.title) : 'None selected — click an exam on the left'}
+                  </div>
+                </div>
+
+                <form onsubmit="app.proceedToBriefing(event)" class="space-y-4">
+                  <div>
+                    <label class="block text-sm font-semibold text-slate-700 mb-1.5">Full Name <span class="text-rose-500">*</span></label>
+                    <input id="student-name-input" type="text" required placeholder="e.g. Sarah Jenkins"
+                      value="${escapeHtml(state.studentName)}"
+                      oninput="state.studentName = this.value"
+                      class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500" />
+                  </div>
+
+                  <div>
+                    <label class="block text-sm font-semibold text-slate-700 mb-1.5">Email Address <span class="text-rose-500">*</span></label>
+                    <input id="student-email-input" type="email" required placeholder="e.g. sarah.jenkins@school.edu"
+                      value="${escapeHtml(state.studentEmail)}"
+                      oninput="state.studentEmail = this.value"
+                      class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500" />
+                    <p class="text-xs text-slate-400 mt-1">Used to record your grade and prevent duplicate submissions.</p>
+                  </div>
+
+                  <div>
+                    <label class="block text-sm font-semibold text-slate-700 mb-1.5">Section <span class="text-rose-500">*</span></label>
+                    <input id="student-section-input" type="text" required placeholder="e.g. Section A, Group 2"
+                      value="${escapeHtml(state.studentSection)}"
+                      oninput="state.studentSection = this.value"
+                      class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500" />
+                  </div>
+
+                  <div>
+                    <label class="block text-sm font-semibold text-slate-700 mb-1.5">Exam Code <span class="text-rose-500">*</span></label>
+                    <input id="student-exam-code-input" type="text" required placeholder="e.g. BIO101"
+                      value="${escapeHtml(state.studentExamCode)}"
+                      oninput="state.studentExamCode = this.value.toUpperCase()"
+                      class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-mono uppercase placeholder:normal-case placeholder:font-sans focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500" />
+                    <p class="text-xs text-slate-400 mt-1">Required — must match the exam code to enter.</p>
+                  </div>
+
+                  <button type="submit"
+                    class="w-full py-3 px-4 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 transition-all bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm">
+                    <span>Continue to Exam Briefing</span>
+                    <i data-lucide="arrow-right" class="w-4 h-4"></i>
+                  </button>
+                </form>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderStudentBriefing() {
+      const exam = state.exams.find(e => e.id === state.selectedExamId);
+      if (!exam) {
+        state.studentStep = 'select';
+        return renderStudentSelect();
+      }
+      const totalPts = exam.questions.reduce((acc, q) => acc + (Number(q.points) || 1), 0);
+
+      return `
+        <div class="max-w-2xl mx-auto">
+          <button onclick="app.backToSelect()" class="inline-flex items-center gap-1.5 text-sm font-medium text-slate-500 hover:text-slate-900 mb-4">
+            <i data-lucide="arrow-left" class="w-4 h-4"></i> Back to Exam Selection
+          </button>
+
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="bg-slate-900 text-white p-6 sm:p-8">
+              <div class="flex items-center gap-2 mb-2">
+                <span class="text-xs font-bold px-2.5 py-1 rounded-md bg-indigo-500/30 text-indigo-200 border border-indigo-400/30">${escapeHtml(exam.code)}</span>
+                ${exam.subject ? `<span class="text-xs font-medium text-slate-300">${escapeHtml(exam.subject)}</span>` : ''}
+              </div>
+              <h1 class="text-2xl font-extrabold">${escapeHtml(exam.title)}</h1>
+              <p class="text-slate-300 text-sm mt-2">${escapeHtml(exam.description || 'Read each question carefully before answering.')}</p>
+            </div>
+
+            <div class="p-6 sm:p-8 space-y-6">
+              <!-- Student Info Pill -->
+              <div class="flex items-center gap-3 p-4 rounded-xl bg-slate-50 border border-slate-200">
+                <div class="w-10 h-10 rounded-full bg-indigo-100 text-indigo-700 font-bold flex items-center justify-center shrink-0">
+                  ${escapeHtml(state.studentName.charAt(0).toUpperCase())}
+                </div>
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="text-sm font-bold text-slate-900">${escapeHtml(state.studentName)}</span>
+                    <span class="text-xs font-semibold px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-700">Section: ${escapeHtml(state.studentSection)}</span>
+                  </div>
+                  <div class="text-xs text-slate-500 mt-0.5">${escapeHtml(state.studentEmail)}</div>
+                  <div class="text-xs text-slate-600 mt-1">Exam Code: <strong class="text-slate-800 font-mono">${escapeHtml(state.studentExamCode)}</strong></div>
+                </div>
+              </div>
+
+              <!-- Key Exam Specs -->
+              <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div class="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-100 text-center">
+                  <div class="text-xs font-semibold text-indigo-600 uppercase">Duration</div>
+                  <div class="text-xl font-extrabold text-slate-900 mt-1">${exam.timerMinutes} min</div>
+                </div>
+                <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-center">
+                  <div class="text-xs font-semibold text-slate-500 uppercase">Questions</div>
+                  <div class="text-xl font-extrabold text-slate-900 mt-1">${exam.questions.length}</div>
+                </div>
+                <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-center">
+                  <div class="text-xs font-semibold text-slate-500 uppercase">Total Points</div>
+                  <div class="text-xl font-extrabold text-slate-900 mt-1">${totalPts}</div>
+                </div>
+                <div class="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-100 text-center">
+                  <div class="text-xs font-semibold text-emerald-700 uppercase">Pass Score</div>
+                  <div class="text-xl font-extrabold text-slate-900 mt-1">${exam.passingScore}%</div>
+                </div>
+              </div>
+
+              <!-- Rules -->
+              <div class="space-y-2.5 text-sm text-slate-600 bg-amber-50/60 border border-amber-200/80 rounded-xl p-4">
+                <div class="font-bold text-amber-900 flex items-center gap-2">
+                  <i data-lucide="info" class="w-4 h-4 text-amber-600"></i> Important Exam Instructions
+                </div>
+                <ul class="list-disc pl-5 space-y-1 text-amber-900/80 text-xs sm:text-sm">
+                  <li>The countdown timer starts immediately once you click <strong>Start Exam</strong>.</li>
+                  <li>You can navigate freely between questions and flag any question for review.</li>
+                  <li>When the timer reaches <strong>00:00</strong>, your current answers will be submitted automatically.</li>
+                </ul>
+              </div>
+
+              <button onclick="app.startExam()"
+                class="w-full py-3.5 px-6 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-base shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-2">
+                <i data-lucide="play-circle" class="w-5 h-5"></i>
+                <span>Start Exam Now</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderStudentExamInterface() {
+      const session = state.activeExamSession;
+      if (!session) return renderStudentSelect();
+
+      const { exam, answers, flagged, currentIdx, remainingSeconds } = session;
+      const q = exam.questions[currentIdx];
+      const totalQ = exam.questions.length;
+      const answeredCount = Object.values(answers).filter(v => v !== undefined && String(v).trim() !== '').length;
+      const progressPct = Math.round((answeredCount / totalQ) * 100);
+      const isFlagged = flagged.has(q.id);
+
+      // Timer color logic
+      const totalSeconds = exam.timerMinutes * 60;
+      const pctRemaining = remainingSeconds / totalSeconds;
+      let timerClasses = 'bg-slate-900 text-white';
+      if (remainingSeconds <= 60) {
+        timerClasses = 'bg-rose-600 text-white timer-urgent';
+      } else if (pctRemaining <= 0.2) {
+        timerClasses = 'bg-amber-500 text-white';
+      }
+
+      return `
+        <div class="max-w-5xl mx-auto">
+          <!-- Sticky Exam Top Bar -->
+          <div class="sticky top-16 z-20 bg-white/95 backdrop-blur-xs border border-slate-200 rounded-2xl shadow-sm p-4 mb-6">
+            <div class="flex flex-wrap items-center justify-between gap-4">
+              <div class="min-w-0">
+                <div class="text-xs font-bold text-indigo-600 uppercase tracking-wider">${escapeHtml(exam.code)} • ${escapeHtml(state.studentName)}${state.studentSection ? ` • ${escapeHtml(state.studentSection)}` : ''}</div>
+                <h1 class="text-base sm:text-lg font-bold text-slate-900 truncate">${escapeHtml(exam.title)}</h1>
+              </div>
+
+              <div class="flex items-center gap-3">
+                <!-- Live Countdown Timer -->
+                <div id="exam-timer-badge" class="px-4 py-2 rounded-xl font-mono text-lg font-extrabold flex items-center gap-2 shadow-xs transition-colors ${timerClasses}">
+                  <i data-lucide="timer" class="w-5 h-5"></i>
+                  <span id="exam-timer-text">${formatTime(remainingSeconds)}</span>
+                </div>
+
+                <button onclick="app.confirmSubmitExam()"
+                  class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shadow-xs transition">
+                  Submit Exam
+                </button>
+              </div>
+            </div>
+
+            <!-- Progress Bar -->
+            <div class="mt-3 flex items-center gap-3">
+              <div class="flex-1 h-2 bg-slate-100 rounded-full overflow-hidden">
+                <div class="h-full bg-indigo-600 rounded-full transition-all duration-300" style="width: ${progressPct}%"></div>
+              </div>
+              <span class="text-xs font-semibold text-slate-500 shrink-0">${answeredCount}/${totalQ} answered</span>
+            </div>
+          </div>
+
+          <!-- Main Exam Grid -->
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <!-- Question Card -->
+            <div class="lg:col-span-8">
+              <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 sm:p-8">
+                <div class="flex items-center justify-between gap-2 mb-5">
+                  <div class="flex items-center gap-2">
+                    <span class="px-3 py-1 rounded-lg bg-indigo-50 text-indigo-700 text-xs font-bold">Question ${currentIdx + 1} of ${totalQ}</span>
+                    <span class="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600 text-xs font-semibold">${q.points} ${q.points == 1 ? 'pt' : 'pts'}</span>
+                  </div>
+                  <button onclick="app.toggleFlagQuestion('${q.id}')"
+                    class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${isFlagged ? 'bg-amber-50 border-amber-300 text-amber-700' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'}">
+                    <i data-lucide="flag" class="w-3.5 h-3.5 ${isFlagged ? 'fill-amber-500 text-amber-500' : ''}"></i>
+                    <span>${isFlagged ? 'Flagged' : 'Flag for Review'}</span>
+                  </button>
+                </div>
+
+                ${q.text && q.text.trim() ? `
+                  <h2 class="text-lg sm:text-xl font-bold text-slate-900 leading-snug ${q.image ? 'mb-4' : 'mb-6'}">${escapeHtml(q.text)}</h2>
+                ` : ''}
+
+                ${q.image ? `
+                  <div data-img-wrap class="mb-6 bg-slate-50 border border-slate-200 rounded-xl p-3 text-center">
+                    <img src="${escapeHtml(q.image)}" alt="Question ${currentIdx + 1} photo"
+                      onclick="app.openImageZoom(this.src)"
+                      class="max-h-[440px] max-w-full w-auto mx-auto rounded-lg object-contain cursor-zoom-in shadow-xs" />
+                    <button type="button" onclick="app.openImageZoom(this.closest('[data-img-wrap]').querySelector('img').src)"
+                      class="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:text-indigo-800">
+                      <i data-lucide="zoom-in" class="w-3.5 h-3.5"></i> Click photo to view full size
+                    </button>
+                  </div>
+                ` : ''}
+
+                <!-- Answer Input Area -->
+                <div class="space-y-3">
+                  ${q.type === 'mcq' || q.type === 'tf' ? (
+                    (q.type === 'tf' ? ['True', 'False'] : q.options).map((opt, i) => {
+                      const isChecked = answers[q.id] === opt;
+                      return `
+                        <label onclick="app.setAnswer('${q.id}', ${JSON.stringify(opt).replace(/"/g, '&quot;')})"
+                          class="flex items-center gap-3.5 p-4 rounded-xl border-2 cursor-pointer transition-all ${isChecked ? 'border-indigo-600 bg-indigo-50/60' : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50'}">
+                          <div class="w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 ${isChecked ? 'border-indigo-600 bg-indigo-600' : 'border-slate-300'}">
+                            ${isChecked ? '<div class="w-2 h-2 rounded-full bg-white"></div>' : ''}
+                          </div>
+                          <span class="text-sm sm:text-base font-medium text-slate-800">${escapeHtml(opt)}</span>
+                        </label>
+                      `;
+                    }).join('')
+                  ) : `
+                    <div>
+                      <label class="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Your Short Answer</label>
+                      <textarea rows="4" oninput="app.setShortAnswer('${q.id}', this.value)"
+                        placeholder="Type your answer here..."
+                        class="w-full p-4 rounded-xl border-2 border-slate-200 focus:border-indigo-500 focus:outline-none text-sm sm:text-base text-slate-900">${escapeHtml(answers[q.id] || '')}</textarea>
+                    </div>
+                  `}
+                </div>
+
+                <!-- Navigation Footer -->
+                <div class="mt-8 pt-5 border-t border-slate-100 flex items-center justify-between gap-3">
+                  <button onclick="app.goToQuestion(${currentIdx - 1})" ${currentIdx === 0 ? 'disabled' : ''}
+                    class="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-sm font-semibold border transition ${currentIdx === 0 ? 'border-slate-200 text-slate-300 cursor-not-allowed' : 'border-slate-300 text-slate-700 hover:bg-slate-50'}">
+                    <i data-lucide="chevron-left" class="w-4 h-4"></i> Previous
+                  </button>
+
+                  ${currentIdx < totalQ - 1 ? `
+                    <button onclick="app.goToQuestion(${currentIdx + 1})"
+                      class="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold shadow-xs transition">
+                      Next <i data-lucide="chevron-right" class="w-4 h-4"></i>
+                    </button>
+                  ` : `
+                    <button onclick="app.confirmSubmitExam()"
+                      class="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shadow-xs transition">
+                      Finish & Submit <i data-lucide="check-circle-2" class="w-4 h-4"></i>
+                    </button>
+                  `}
+                </div>
+              </div>
+            </div>
+
+            <!-- Question Navigator Sidebar -->
+            <div class="lg:col-span-4">
+              <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sticky top-48">
+                <h3 class="text-sm font-bold text-slate-900 mb-3">Question Navigator</h3>
+                <div class="grid grid-cols-5 gap-2">
+                  ${exam.questions.map((item, idx) => {
+                    const isAns = answers[item.id] !== undefined && String(answers[item.id]).trim() !== '';
+                    const isCur = idx === currentIdx;
+                    const isFlg = flagged.has(item.id);
+                    let cls = 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200';
+                    if (isAns) cls = 'bg-emerald-100 text-emerald-800 border-emerald-300';
+                    if (isCur) cls += ' ring-2 ring-indigo-600 ring-offset-1 font-bold';
+                    return `
+                      <button onclick="app.goToQuestion(${idx})"
+                        class="relative h-10 rounded-xl border text-sm font-semibold transition flex items-center justify-center ${cls}">
+                        ${idx + 1}
+                        ${isFlg ? '<span class="absolute -top-1 -right-1 w-3 h-3 rounded-full bg-amber-500 border-2 border-white"></span>' : ''}
+                      </button>
+                    `;
+                  }).join('')}
+                </div>
+
+                <!-- Legend -->
+                <div class="mt-5 pt-4 border-t border-slate-100 grid grid-cols-2 gap-2 text-xs text-slate-600">
+                  <div class="flex items-center gap-2"><span class="w-3 h-3 rounded bg-emerald-200 border border-emerald-400"></span> Answered</div>
+                  <div class="flex items-center gap-2"><span class="w-3 h-3 rounded bg-slate-200 border border-slate-300"></span> Unanswered</div>
+                  <div class="flex items-center gap-2"><span class="w-3 h-3 rounded bg-white border-2 border-indigo-600"></span> Current</div>
+                  <div class="flex items-center gap-2"><span class="w-3 h-3 rounded-full bg-amber-500"></span> Flagged</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderStudentSubmitted() {
+      const sub = state.lastSubmission;
+      const exam = state.exams.find(e => e.id === sub?.examId);
+      if (!sub) {
+        state.studentStep = 'select';
+        return renderStudentSelect();
+      }
+
+      const showResults = exam ? exam.showResults : true;
+
+      return `
+        <div class="max-w-3xl mx-auto">
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="p-8 text-center border-b border-slate-100 bg-gradient-to-b from-emerald-50/70 to-white">
+              <div class="w-16 h-16 rounded-2xl bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto mb-4">
+                <i data-lucide="check-circle-2" class="w-9 h-9"></i>
+              </div>
+              <h1 class="text-2xl font-extrabold text-slate-900">Exam Submitted Successfully!</h1>
+              <p class="text-slate-600 text-sm mt-1.5">
+                Your responses for <strong>${escapeHtml(sub.examTitle)}</strong> have been recorded for your teacher.
+              </p>
+
+              <div class="mt-6 inline-flex flex-wrap items-center justify-center gap-4 text-sm">
+                <div class="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 font-medium">
+                  Time Taken: <strong class="text-slate-900">${formatTime(sub.timeTakenSeconds)}</strong>
+                </div>
+                ${showResults ? `
+                  <div class="px-4 py-2 rounded-xl ${sub.passed ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'} font-bold">
+                    Score: ${sub.earnedPoints}/${sub.totalPoints} (${sub.percentage}%) • ${sub.passed ? 'PASSED' : 'NOT PASSED'}
+                  </div>
+                ` : `
+                  <div class="px-4 py-2 rounded-xl bg-indigo-50 text-indigo-700 font-medium">
+                    Results will be released by your teacher
+                  </div>
+                `}
+              </div>
+            </div>
+
+            ${showResults && exam ? `
+              <div class="p-6 sm:p-8 space-y-4">
+                <h2 class="text-base font-bold text-slate-900">Answer Review</h2>
+                ${exam.questions.map((q, i) => {
+                  const studentAns = sub.answers[q.id] || '(No answer)';
+                  const ptsEarned = sub.questionScores?.[q.id] ?? 0;
+                  const isCorrect = ptsEarned >= q.points;
+                  return `
+                    <div class="p-4 rounded-xl border ${isCorrect ? 'border-emerald-200 bg-emerald-50/40' : 'border-rose-200 bg-rose-50/40'}">
+                      <div class="flex items-start justify-between gap-3">
+                        <div class="text-sm font-semibold text-slate-900">${i + 1}. ${escapeHtml(q.text || '(Photo Question)')}</div>
+                        <span class="text-xs font-bold px-2 py-0.5 rounded-md shrink-0 ${isCorrect ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}">
+                          ${ptsEarned}/${q.points} pts
+                        </span>
+                      </div>
+                      ${q.image ? `
+                        <div class="mt-2.5">
+                          <img src="${escapeHtml(q.image)}" alt="Question ${i + 1} photo"
+                            onclick="app.openImageZoom(this.src)"
+                            class="max-h-48 max-w-full rounded-lg border border-slate-200 bg-white object-contain cursor-zoom-in" />
+                        </div>
+                      ` : ''}
+                      <div class="mt-2 text-xs sm:text-sm space-y-1">
+                        <div><span class="text-slate-500">Your Answer:</span> <strong class="text-slate-800">${escapeHtml(studentAns)}</strong></div>
+                        ${!isCorrect ? `<div><span class="text-slate-500">Expected Answer:</span> <strong class="text-emerald-700">${escapeHtml(q.correctAnswer)}</strong></div>` : ''}
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            ` : ''}
+
+            <div class="p-6 bg-slate-50 border-t border-slate-100 flex justify-center">
+              <button onclick="app.resetStudentPortal()"
+                class="px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold shadow-xs transition">
+                Return to Exam Portal
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 7. TEACHER DASHBOARD VIEWS
+    // =========================================================================
+    function renderTeacherLogin() {
+      return `
+        <div class="max-w-md mx-auto py-12">
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-8 text-center">
+            <div class="w-14 h-14 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto mb-4">
+              <i data-lucide="lock" class="w-7 h-7"></i>
+            </div>
+            <h1 class="text-xl font-extrabold text-slate-900">Teacher Dashboard</h1>
+            <p class="text-sm text-slate-500 mt-1">Enter your teacher passcode to manage exams and export student responses.</p>
+
+            <form onsubmit="app.unlockTeacher(event)" class="mt-6 space-y-4 text-left">
+              <div>
+                <label class="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">Passcode</label>
+                <input id="teacher-passcode-input" type="password" required placeholder="Enter passcode"
+                  class="w-full px-4 py-3 rounded-xl border border-slate-300 text-center text-lg tracking-widest font-bold focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+              <button type="submit"
+                class="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm shadow-sm transition">
+                Unlock Dashboard
+              </button>
+            </form>
+
+          </div>
+        </div>
+      `;
+    }
+
+    function renderTeacherDashboard() {
+      const activeExamsCount = state.exams.filter(e => e.active).length;
+      const totalSubs = state.submissions.length;
+      const avgScore = totalSubs > 0
+        ? Math.round(state.submissions.reduce((acc, s) => acc + (s.percentage || 0), 0) / totalSubs)
+        : 0;
+      const passRate = totalSubs > 0
+        ? Math.round((state.submissions.filter(s => s.passed).length / totalSubs) * 100)
+        : 0;
+
+      return `
+        <div class="space-y-6">
+          <!-- Top Bar & KPIs -->
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h1 class="text-2xl font-extrabold text-slate-900">Teacher Dashboard</h1>
+              <p class="text-sm text-slate-500">Manage timed exams, grade responses, and export directly to Google Sheets & Supabase.</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button onclick="app.openExamEditor()"
+                class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold shadow-xs transition">
+                <i data-lucide="plus" class="w-4 h-4"></i> Create New Exam
+              </button>
+              <button onclick="app.downloadPublishedHtml()" title="Download updated index.html with all exams, photos, passcode, and Google Sheets link"
+                class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold shadow-xs transition">
+                <i data-lucide="download" class="w-4 h-4"></i> Download index.html
+              </button>
+              <button onclick="app.lockTeacher()" title="Lock Dashboard"
+                class="p-2.5 rounded-xl border border-slate-200 bg-white text-slate-600 hover:text-rose-600 hover:border-rose-200 transition">
+                <i data-lucide="log-out" class="w-4 h-4"></i>
+              </button>
+            </div>
+          </div>
+
+          <!-- KPI Cards -->
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div class="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
+              <div class="flex items-center justify-between text-slate-500 text-xs font-semibold uppercase">
+                <span>Active Exams</span>
+                <i data-lucide="file-check-2" class="w-4 h-4 text-indigo-500"></i>
+              </div>
+              <div class="text-2xl font-extrabold text-slate-900 mt-2">${activeExamsCount} <span class="text-xs font-medium text-slate-400">/ ${state.exams.length} total</span></div>
+            </div>
+            <div class="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
+              <div class="flex items-center justify-between text-slate-500 text-xs font-semibold uppercase">
+                <span>Submissions</span>
+                <i data-lucide="users" class="w-4 h-4 text-blue-500"></i>
+              </div>
+              <div class="text-2xl font-extrabold text-slate-900 mt-2">${totalSubs}</div>
+            </div>
+            <div class="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
+              <div class="flex items-center justify-between text-slate-500 text-xs font-semibold uppercase">
+                <span>Average Score</span>
+                <i data-lucide="bar-chart-3" class="w-4 h-4 text-amber-500"></i>
+              </div>
+              <div class="text-2xl font-extrabold text-slate-900 mt-2">${avgScore}%</div>
+            </div>
+            <div class="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
+              <div class="flex items-center justify-between text-slate-500 text-xs font-semibold uppercase">
+                <span>Pass Rate</span>
+                <i data-lucide="award" class="w-4 h-4 text-emerald-500"></i>
+              </div>
+              <div class="text-2xl font-extrabold text-emerald-600 mt-2">${passRate}%</div>
+            </div>
+          </div>
+
+          <!-- Sub-Navigation Tabs -->
+          <div class="border-b border-slate-200 flex items-center gap-6 overflow-x-auto">
+            <button onclick="app.setTeacherTab('exams')"
+              class="pb-3 text-sm font-semibold border-b-2 transition whitespace-nowrap flex items-center gap-2 ${state.teacherTab === 'exams' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-800'}">
+              <i data-lucide="folder-kanban" class="w-4 h-4"></i> Exam Builder & Manager
+            </button>
+            <button onclick="app.setTeacherTab('responses')"
+              class="pb-3 text-sm font-semibold border-b-2 transition whitespace-nowrap flex items-center gap-2 ${state.teacherTab === 'responses' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-800'}">
+              <i data-lucide="table-2" class="w-4 h-4"></i> Collected Responses
+              <span class="px-2 py-0.5 rounded-full text-xs bg-slate-100 text-slate-700">${totalSubs}</span>
+            </button>
+            <button onclick="app.setTeacherTab('settings')"
+              class="pb-3 text-sm font-semibold border-b-2 transition whitespace-nowrap flex items-center gap-2 ${state.teacherTab === 'settings' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-800'}">
+              <i data-lucide="settings" class="w-4 h-4"></i> Settings
+            </button>
+          </div>
+
+          <!-- Tab Content -->
+          ${state.teacherTab === 'exams' ? renderTeacherExamsTab() : ''}
+          ${state.teacherTab === 'responses' ? renderTeacherResponsesTab() : ''}
+          ${state.teacherTab === 'settings' ? renderTeacherSettingsTab() : ''}
+        </div>
+      `;
+    }
+
+    function renderTeacherExamsTab() {
+      if (state.exams.length === 0) {
+        return `
+          <div class="bg-white rounded-2xl border border-slate-200 p-12 text-center">
+            <h3 class="text-base font-bold text-slate-900">No Exams Yet</h3>
+            <p class="text-sm text-slate-500 mt-1 mb-4">Create your first timed exam to get started.</p>
+            <button onclick="app.openExamEditor()" class="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold">Create Exam</button>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
+          ${state.exams.map(exam => {
+            const subCount = state.submissions.filter(s => s.examId === exam.id).length;
+            return `
+              <div class="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 flex flex-col justify-between">
+                <div>
+                  <div class="flex items-start justify-between gap-3">
+                    <div class="flex items-center gap-2 flex-wrap">
+                      <span class="text-xs font-bold px-2.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-100">${escapeHtml(exam.code)}</span>
+                      <span class="text-xs font-semibold px-2.5 py-0.5 rounded-full ${exam.active ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-slate-100 text-slate-500 border border-slate-200'}">
+                        ${exam.active ? 'Active' : 'Closed'}
+                      </span>
+                    </div>
+                    <button onclick="app.toggleExamActive('${exam.id}')" class="text-xs font-semibold text-indigo-600 hover:underline">
+                      ${exam.active ? 'Close Exam' : 'Activate'}
+                    </button>
+                  </div>
+
+                  <h3 class="text-base font-bold text-slate-900 mt-2.5">${escapeHtml(exam.title)}</h3>
+                  <p class="text-sm text-slate-500 mt-1 line-clamp-2">${escapeHtml(exam.description || 'No description provided.')}</p>
+
+                  <div class="mt-4 flex flex-wrap gap-3 text-xs font-medium text-slate-600">
+                    <span class="flex items-center gap-1"><i data-lucide="clock" class="w-3.5 h-3.5 text-slate-400"></i> ${exam.timerMinutes} min</span>
+                    <span class="flex items-center gap-1"><i data-lucide="help-circle" class="w-3.5 h-3.5 text-slate-400"></i> ${exam.questions.length} Qs</span>
+                    <span class="flex items-center gap-1"><i data-lucide="users" class="w-3.5 h-3.5 text-slate-400"></i> ${subCount} submissions</span>
+                    <span class="flex items-center gap-1"><i data-lucide="target" class="w-3.5 h-3.5 text-slate-400"></i> Pass: ${exam.passingScore}%</span>
+                  </div>
+                </div>
+
+                <div class="mt-5 pt-4 border-t border-slate-100 flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-2">
+                    <button onclick="app.openExamEditor('${exam.id}')" class="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition flex items-center gap-1">
+                      <i data-lucide="pencil" class="w-3.5 h-3.5"></i> Edit
+                    </button>
+                    <button onclick="app.duplicateExam('${exam.id}')" class="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition flex items-center gap-1">
+                      <i data-lucide="copy" class="w-3.5 h-3.5"></i> Duplicate
+                    </button>
+                  </div>
+                  <button onclick="app.confirmDeleteExam('${exam.id}')" class="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition" title="Delete Exam">
+                    <i data-lucide="trash-2" class="w-4 h-4"></i>
+                  </button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+    }
+
+    function getFilteredSubmissions() {
+      return state.submissions.filter(s => {
+        if (state.filterExamId !== 'all' && s.examId !== state.filterExamId) return false;
+        if (state.searchQuery.trim() !== '') {
+          const q = state.searchQuery.toLowerCase();
+          const matchName = (s.studentName || '').toLowerCase().includes(q);
+          const matchEmail = (s.studentEmail || '').toLowerCase().includes(q);
+          const matchSection = (s.studentSection || '').toLowerCase().includes(q);
+          const matchExamCode = (s.enteredExamCode || s.examCode || '').toLowerCase().includes(q);
+          if (!matchName && !matchEmail && !matchSection && !matchExamCode) return false;
+        }
+        return true;
+      });
+    }
+
+    function renderTeacherResponsesTab() {
+      const filtered = getFilteredSubmissions();
+      const webhookActive = Boolean(state.settings.webhookUrl && state.settings.webhookUrl.trim());
+      const supabaseActive = Boolean(SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY);
+
+      return `
+        <div class="space-y-5">
+          <!-- Prominent Google Sheets Export & Dual-Save Panel -->
+          <div class="bg-gradient-to-r from-emerald-50 via-teal-50 to-indigo-50 rounded-2xl border border-emerald-200/80 p-5">
+            <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div class="flex items-start gap-3">
+                <div class="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                  <i data-lucide="sheet" class="w-5 h-5"></i>
+                </div>
+                <div>
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <h2 class="text-base font-bold text-slate-900">Google Sheets Export & Live Dual-Sync</h2>
+                    ${webhookActive ? '<span class="text-xs font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 border border-emerald-200">Google Sheets Active</span>' : ''}
+                    ${supabaseActive ? '<span class="text-xs font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 border border-indigo-200">Supabase Backup Active</span>' : ''}
+                  </div>
+                  <p class="text-xs sm:text-sm text-slate-600 mt-0.5">Export filtered student responses (${filtered.length}) to Google Sheets or view live backups in Supabase.</p>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2.5">
+                <button onclick="app.exportCsvForSheets()"
+                  class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold shadow-xs transition">
+                  <i data-lucide="download" class="w-4 h-4"></i> Download CSV for Google Sheets
+                </button>
+                <button onclick="app.copyAndOpenGoogleSheet()"
+                  class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 text-xs sm:text-sm font-semibold shadow-xs transition">
+                  <i data-lucide="external-link" class="w-4 h-4 text-emerald-600"></i> Copy & Open New Google Sheet
+                </button>
+                <button onclick="app.openWebhookModal()"
+                  class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold shadow-xs transition">
+                  <i data-lucide="webhook" class="w-4 h-4"></i> Live Auto-Sync Setup
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Filters Bar -->
+          <div class="flex flex-col sm:flex-row gap-3">
+            <div class="relative flex-1">
+              <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2"></i>
+              <input type="text" placeholder="Search by name, email, section, or exam code..." value="${escapeHtml(state.searchQuery)}"
+                oninput="app.setSearchQuery(this.value)"
+                class="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <select onchange="app.setFilterExam(this.value)"
+              class="px-4 py-2.5 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+              <option value="all" ${state.filterExamId === 'all' ? 'selected' : ''}>All Exams</option>
+              ${state.exams.map(e => `<option value="${e.id}" ${state.filterExamId === e.id ? 'selected' : ''}>${escapeHtml(e.title)} (${escapeHtml(e.code)})</option>`).join('')}
+            </select>
+          </div>
+
+          <!-- Responses Table -->
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+            <div class="overflow-x-auto">
+              <table class="w-full text-left border-collapse">
+                <thead>
+                  <tr class="bg-slate-50 border-b border-slate-200 text-xs font-bold uppercase tracking-wider text-slate-500">
+                    <th class="py-3.5 px-4">Student</th>
+                    <th class="py-3.5 px-4">Section</th>
+                    <th class="py-3.5 px-4">Exam</th>
+                    <th class="py-3.5 px-4">Score</th>
+                    <th class="py-3.5 px-4">Status</th>
+                    <th class="py-3.5 px-4">Time Taken</th>
+                    <th class="py-3.5 px-4">Submitted</th>
+                    <th class="py-3.5 px-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 text-sm">
+                  ${filtered.length === 0 ? `
+                    <tr>
+                      <td colspan="8" class="py-12 text-center text-slate-500">
+                        No student submissions match your current filters.
+                      </td>
+                    </tr>
+                  ` : filtered.map(sub => `
+                    <tr class="hover:bg-slate-50/70 transition">
+                      <td class="py-3.5 px-4">
+                        <div class="font-semibold text-slate-900">${escapeHtml(sub.studentName)}</div>
+                        <div class="text-xs text-slate-500">${escapeHtml(sub.studentEmail)}</div>
+                      </td>
+                      <td class="py-3.5 px-4">
+                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-semibold bg-slate-100 text-slate-700">
+                          ${escapeHtml(sub.studentSection || '—')}
+                        </span>
+                      </td>
+                      <td class="py-3.5 px-4">
+                        <div class="font-medium text-slate-800">${escapeHtml(sub.examTitle)}</div>
+                        <div class="text-xs text-indigo-600 font-mono font-semibold">${escapeHtml(sub.enteredExamCode || sub.examCode || '')}</div>
+                      </td>
+                      <td class="py-3.5 px-4 font-bold text-slate-900">
+                        ${sub.earnedPoints}/${sub.totalPoints} <span class="text-xs font-semibold text-slate-500">(${sub.percentage}%)</span>
+                      </td>
+                      <td class="py-3.5 px-4">
+                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold ${sub.passed ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}">
+                          ${sub.passed ? 'Passed' : 'Failed'}
+                        </span>
+                      </td>
+                      <td class="py-3.5 px-4 text-slate-600 font-mono text-xs">${formatTime(sub.timeTakenSeconds)}</td>
+                      <td class="py-3.5 px-4 text-slate-500 text-xs">${formatDate(sub.submittedAt)}</td>
+                      <td class="py-3.5 px-4 text-right whitespace-nowrap">
+                        <button onclick="app.openSubmissionDetail('${sub.id}')"
+                          class="px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition mr-1">
+                          View / Grade
+                        </button>
+                        <button onclick="app.confirmDeleteSubmission('${sub.id}')"
+                          class="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition" title="Delete Submission">
+                          <i data-lucide="trash-2" class="w-4 h-4 inline"></i>
+                        </button>
+                      </td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderTeacherSettingsTab() {
+      return `
+        <div class="max-w-xl space-y-6">
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-xs p-6">
+            <h2 class="text-base font-bold text-slate-900 mb-1">Teacher Passcode</h2>
+            <p class="text-sm text-slate-500 mb-4">Change the passcode required to access the Teacher Dashboard.</p>
+            <form onsubmit="app.updatePasscode(event)" class="flex gap-3">
+              <input id="new-passcode-input" type="text" required minlength="4" placeholder="New passcode (min 4 chars)"
+                value="${escapeHtml(state.settings.passcode)}"
+                class="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              <button type="submit" class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition">
+                Save Passcode
+              </button>
+            </form>
+          </div>
+
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-xs p-6">
+            <h2 class="text-base font-bold text-slate-900 mb-1">Google Sheets Live Auto-Sync</h2>
+            <p class="text-sm text-slate-500 mb-4">Configure a Google Apps Script Web App URL to automatically append every new exam submission to your Google Sheet.</p>
+            <button onclick="app.openWebhookModal()" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition inline-flex items-center gap-2">
+              <i data-lucide="webhook" class="w-4 h-4"></i> Configure Webhook & View Script
+            </button>
+          </div>
+
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-xs p-6">
+            <div class="flex items-center justify-between gap-2 mb-1">
+              <h2 class="text-base font-bold text-slate-900">Supabase Dual-Save Database</h2>
+              <span class="text-xs font-bold px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 border border-indigo-200">Connected</span>
+            </div>
+            <p class="text-sm text-slate-500">Every student submission is automatically saved to your Supabase <code>${escapeHtml(SUPABASE_TABLE)}</code> table in parallel with Google Sheets.</p>
+          </div>
+
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-xs p-6">
+            <h2 class="text-base font-bold text-slate-900 mb-1">Publish Changes for Students</h2>
+            <p class="text-sm text-slate-500 mb-4">Download a fresh <code>index.html</code> containing all your exams, uploaded question photos, passcode, Google Sheet URL, and Supabase dual-save backup, then upload it to GitHub Pages or Cloudflare.</p>
+            <button onclick="app.downloadPublishedHtml()" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition inline-flex items-center gap-2">
+              <i data-lucide="download" class="w-4 h-4"></i> Download Ready-to-Publish index.html
+            </button>
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 8. INTERACTIVE ACTIONS & MODALS
+    // =========================================================================
+    window.app = {
+      switchMode(mode) {
+        if (state.activeExamSession && mode === 'teacher') {
+          showToast('Please submit or finish the active exam first.', 'warning');
+          return;
+        }
+        state.mode = mode;
+        render();
+      },
+
+      // --- Student Portal Actions ---
+      selectExam(examId) {
+        state.selectedExamId = examId;
+        render();
+      },
+
+      findExamByCode() {
+        const input = document.getElementById('quick-code-input');
+        const code = (input?.value || '').trim().toUpperCase();
+        state.examCodeInput = code;
+        if (!code) {
+          showToast('Please enter an exam code.', 'warning');
+          return;
+        }
+        const found = state.exams.find(e => e.active && (e.code || '').toUpperCase() === code);
+        if (found) {
+          state.selectedExamId = found.id;
+          state.studentExamCode = (found.code || code).toUpperCase();
+          showToast(`Selected "${found.title}"`, 'success');
+          render();
+        } else {
+          showToast(`No active exam found with code "${code}"`, 'error');
+        }
+      },
+
+      proceedToBriefing(e) {
+        e.preventDefault();
+        const nameInput = document.getElementById('student-name-input');
+        const emailInput = document.getElementById('student-email-input');
+        const sectionInput = document.getElementById('student-section-input');
+        const examCodeInput = document.getElementById('student-exam-code-input');
+        const name = (nameInput?.value || '').trim();
+        const email = (emailInput?.value || '').trim().toLowerCase();
+        const section = (sectionInput?.value || '').trim();
+        const enteredExamCode = (examCodeInput?.value || '').trim().toUpperCase();
+
+        if (!name) {
+          showToast('Please enter your full name.', 'error');
+          return;
+        }
+        if (!isValidEmail(email)) {
+          showToast('Please enter a valid email address.', 'error');
+          return;
+        }
+        if (!section) {
+          showToast('Please enter your section.', 'error');
+          return;
+        }
+        if (!enteredExamCode) {
+          showToast('Please enter the exam code.', 'error');
+          return;
+        }
+
+        // Match exam by code if none selected yet, or verify code matches selected exam
+        let selectedExam = state.exams.find(ex => ex.active && ex.id === state.selectedExamId) || null;
+        if (!selectedExam) {
+          const matched = state.exams.find(
+            ex => ex.active && (ex.code || '').trim().toUpperCase() === enteredExamCode
+          );
+          if (!matched) {
+            showToast(`No active exam found with code "${enteredExamCode}".`, 'error');
+            return;
+          }
+          state.selectedExamId = matched.id;
+          selectedExam = matched;
+        } else if ((selectedExam.code || '').trim().toUpperCase() !== enteredExamCode) {
+          showToast(`Exam code "${enteredExamCode}" does not match "${selectedExam.title}".`, 'error');
+          return;
+        }
+
+        // Prevent duplicate submission for the same email & exam
+        const duplicate = state.submissions.find(
+          s => s.examId === state.selectedExamId && (s.studentEmail || '').toLowerCase() === email
+        );
+        if (duplicate) {
+          showToast('This email has already submitted this exam. Contact your teacher to reset.', 'error');
+          return;
+        }
+
+        state.studentName = name;
+        state.studentEmail = email;
+        state.studentSection = section;
+        state.studentExamCode = enteredExamCode;
+        state.studentStep = 'briefing';
+        render();
+      },
+
+      backToSelect() {
+        state.studentStep = 'select';
+        render();
+      },
+
+      startExam() {
+        const exam = state.exams.find(e => e.id === state.selectedExamId);
+        if (!exam) return;
+
+        state.activeExamSession = {
+          exam: structuredClone(exam),
+          answers: {},
+          flagged: new Set(),
+          currentIdx: 0,
+          startTime: Date.now(),
+          remainingSeconds: exam.timerMinutes * 60,
+          timerInterval: null
+        };
+
+        state.studentStep = 'taking';
+        render();
+
+        // Start 1-second countdown
+        state.activeExamSession.timerInterval = setInterval(() => {
+          if (!state.activeExamSession) return;
+          state.activeExamSession.remainingSeconds -= 1;
+
+          const rem = state.activeExamSession.remainingSeconds;
+          const total = state.activeExamSession.exam.timerMinutes * 60;
+          const textEl = document.getElementById('exam-timer-text');
+          const badgeEl = document.getElementById('exam-timer-badge');
+
+          if (textEl) textEl.textContent = formatTime(rem);
+          if (badgeEl) {
+            if (rem <= 60) {
+              badgeEl.className = 'px-4 py-2 rounded-xl font-mono text-lg font-extrabold flex items-center gap-2 shadow-xs transition-colors bg-rose-600 text-white timer-urgent';
+            } else if (rem / total <= 0.2) {
+              badgeEl.className = 'px-4 py-2 rounded-xl font-mono text-lg font-extrabold flex items-center gap-2 shadow-xs transition-colors bg-amber-500 text-white';
+            }
+          }
+
+          if (rem <= 0) {
+            showToast('Time is up! Submitting your exam automatically...', 'warning');
+            app.finalizeExamSubmission();
+          }
+        }, 1000);
+      },
+
+      setAnswer(qId, value) {
+        if (!state.activeExamSession) return;
+        state.activeExamSession.answers[qId] = value;
+        render();
+      },
+
+      setShortAnswer(qId, value) {
+        if (!state.activeExamSession) return;
+        state.activeExamSession.answers[qId] = value;
+      },
+
+      toggleFlagQuestion(qId) {
+        if (!state.activeExamSession) return;
+        if (state.activeExamSession.flagged.has(qId)) {
+          state.activeExamSession.flagged.delete(qId);
+        } else {
+          state.activeExamSession.flagged.add(qId);
+        }
+        render();
+      },
+
+      goToQuestion(idx) {
+        if (!state.activeExamSession) return;
+        const max = state.activeExamSession.exam.questions.length - 1;
+        state.activeExamSession.currentIdx = Math.max(0, Math.min(max, idx));
+        render();
+      },
+
+      confirmSubmitExam() {
+        const session = state.activeExamSession;
+        if (!session) return;
+        const totalQ = session.exam.questions.length;
+        const answeredCount = Object.values(session.answers).filter(v => v !== undefined && String(v).trim() !== '').length;
+        const unansweredCount = totalQ - answeredCount;
+
+        openModal(`
+          <div class="p-6">
+            <div class="flex items-center gap-3 mb-4">
+              <div class="w-10 h-10 rounded-xl bg-indigo-100 text-indigo-600 flex items-center justify-center">
+                <i data-lucide="send" class="w-5 h-5"></i>
+              </div>
+              <div>
+                <h3 class="text-lg font-bold text-slate-900">Submit Exam?</h3>
+                <p class="text-xs text-slate-500">You cannot change your answers after submitting.</p>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3 my-4">
+              <div class="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-center">
+                <div class="text-xs font-semibold text-emerald-700">Answered</div>
+                <div class="text-2xl font-extrabold text-emerald-800">${answeredCount}</div>
+              </div>
+              <div class="p-3.5 rounded-xl ${unansweredCount > 0 ? 'bg-amber-50 border-amber-200' : 'bg-slate-50 border-slate-200'} border text-center">
+                <div class="text-xs font-semibold ${unansweredCount > 0 ? 'text-amber-700' : 'text-slate-500'}">Unanswered</div>
+                <div class="text-2xl font-extrabold ${unansweredCount > 0 ? 'text-amber-800' : 'text-slate-700'}">${unansweredCount}</div>
+              </div>
+            </div>
+
+            <div class="flex justify-end gap-2.5 mt-6">
+              <button onclick="app.closeModal()" class="px-4 py-2 rounded-xl border border-slate-300 text-slate-700 text-sm font-semibold hover:bg-slate-50">
+                Keep Reviewing
+              </button>
+              <button onclick="app.closeModal(); app.finalizeExamSubmission();" class="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shadow-xs">
+                Yes, Submit Now
+              </button>
+            </div>
+          </div>
+        `, 'max-w-md');
+      },
+
+      async finalizeExamSubmission() {
+        const session = state.activeExamSession;
+        if (!session) return;
+
+        clearInterval(session.timerInterval);
+        const { exam, answers, startTime } = session;
+        const timeTakenSeconds = Math.max(1, Math.round((Date.now() - startTime) / 1000));
+
+        // Auto-grade questions
+        let earnedPoints = 0;
+        let totalPoints = 0;
+        const questionScores = {};
+
+        exam.questions.forEach(q => {
+          const pts = Number(q.points) || 1;
+          totalPoints += pts;
+          const studentAns = (answers[q.id] || '').trim();
+          const correctAns = (q.correctAnswer || '').trim();
+          let isCorrect = false;
+
+          if (q.type === 'short') {
+            isCorrect = studentAns.toLowerCase() === correctAns.toLowerCase() && correctAns !== '';
+          } else {
+            isCorrect = studentAns === correctAns;
+          }
+
+          const score = isCorrect ? pts : 0;
+          questionScores[q.id] = score;
+          earnedPoints += score;
+        });
+
+        const percentage = totalPoints > 0 ? Math.round((earnedPoints / totalPoints) * 100) : 0;
+        const passed = percentage >= (exam.passingScore || 60);
+
+        const submission = {
+          id: generateId('sub'),
+          examId: exam.id,
+          examTitle: exam.title,
+          examCode: exam.code,
+          studentName: state.studentName,
+          studentEmail: state.studentEmail,
+          studentSection: state.studentSection,
+          enteredExamCode: state.studentExamCode,
+          answers,
+          questionScores,
+          earnedPoints,
+          totalPoints,
+          percentage,
+          passed,
+          timeTakenSeconds,
+          submittedAt: Date.now()
+        };
+
+        // 1. Emergency local browser backup (in case of network drop)
+        try {
+          localStorage.setItem(`examflow_backup_${submission.id}`, JSON.stringify(submission));
+        } catch (e) {
+          console.warn('Local emergency backup skipped:', e);
+        }
+
+        // 2. Save to app state / Firestore
+        await saveSubmissionToDb(submission);
+
+        // 3. Dual-save in parallel: Google Sheets Webhook + Supabase Database
+        const targetWebhookUrl = (
+          state.settings.webhookUrl ||
+          window.__EXAMFLOW_PUBLISHED_DATA__?.settings?.webhookUrl ||
+          ''
+        ).trim();
+
+        const syncTasks = [];
+        if (targetWebhookUrl) {
+          syncTasks.push(
+            fetch(targetWebhookUrl, {
+              method: 'POST',
+              mode: 'no-cors',
+              keepalive: true,
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify(submission)
+            }).catch(err => {
+              console.warn('Google Sheets webhook sync error:', err);
+              throw err;
+            })
+          );
+        }
+
+        syncTasks.push(
+          saveToSupabase(submission).catch(err => {
+            console.warn('Supabase backup sync error:', err);
+            throw err;
+          })
+        );
+
+        const syncResults = await Promise.allSettled(syncTasks);
+        const anyRemoteFailed = syncResults.some(r => r.status === 'rejected');
+        const anyRemoteSucceeded = syncResults.some(r => r.status === 'fulfilled');
+
+        state.activeExamSession = null;
+        state.lastSubmission = submission;
+        state.studentStep = 'submitted';
+
+        if (!anyRemoteSucceeded && syncTasks.length > 0) {
+          showToast('Saved locally on this device, but cloud sync failed. Please notify your teacher.', 'warning');
+        } else if (anyRemoteFailed) {
+          showToast('Exam submitted and saved to backup!', 'success');
+        } else {
+          showToast('Exam submitted and saved to Google Sheets & Supabase!', 'success');
+        }
+        render();
+      },
+
+      resetStudentPortal() {
+        state.studentStep = 'select';
+        state.selectedExamId = null;
+        state.studentExamCode = '';
+        state.lastSubmission = null;
+        render();
+      },
+
+      // --- Teacher Dashboard Actions ---
+      unlockTeacher(e) {
+        e.preventDefault();
+        const val = document.getElementById('teacher-passcode-input')?.value || '';
+        if (val === state.settings.passcode) {
+          state.teacherUnlocked = true;
+          showToast('Welcome to the Teacher Dashboard!', 'success');
+          render();
+        } else {
+          showToast('Incorrect passcode. Please try again.', 'error');
+        }
+      },
+
+      lockTeacher() {
+        state.teacherUnlocked = false;
+        render();
+      },
+
+      setTeacherTab(tab) {
+        state.teacherTab = tab;
+        render();
+      },
+
+      setFilterExam(examId) {
+        state.filterExamId = examId;
+        render();
+      },
+
+      setSearchQuery(val) {
+        state.searchQuery = val;
+        render();
+      },
+
+      async toggleExamActive(examId) {
+        const exam = state.exams.find(e => e.id === examId);
+        if (!exam) return;
+        const updated = { ...exam, active: !exam.active };
+        await saveExamToDb(updated);
+        showToast(`Exam "${exam.title}" is now ${updated.active ? 'Active' : 'Closed'}.`, 'info');
+      },
+
+      async duplicateExam(examId) {
+        const exam = state.exams.find(e => e.id === examId);
+        if (!exam) return;
+        const copy = structuredClone(exam);
+        copy.id = generateId('exam');
+        copy.title = `${exam.title} (Copy)`;
+        copy.code = `${exam.code}C`;
+        copy.createdAt = Date.now();
+        await saveExamToDb(copy);
+        showToast('Exam duplicated!', 'success');
+      },
+
+      confirmDeleteExam(examId) {
+        const exam = state.exams.find(e => e.id === examId);
+        if (!exam) return;
+        openModal(`
+          <div class="p-6">
+            <h3 class="text-lg font-bold text-slate-900">Delete Exam?</h3>
+            <p class="text-sm text-slate-600 mt-2">Are you sure you want to delete <strong>${escapeHtml(exam.title)}</strong>? This action cannot be undone.</p>
+            <div class="flex justify-end gap-2 mt-6">
+              <button onclick="app.closeModal()" class="px-4 py-2 rounded-xl border border-slate-300 text-sm font-semibold text-slate-700">Cancel</button>
+              <button onclick="app.executeDeleteExam('${examId}')" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold">Delete Exam</button>
+            </div>
+          </div>
+        `, 'max-w-md');
+      },
+
+      async executeDeleteExam(examId) {
+        closeModal();
+        await deleteExamFromDb(examId);
+        showToast('Exam deleted.', 'info');
+      },
+
+      confirmDeleteSubmission(subId) {
+        openModal(`
+          <div class="p-6">
+            <h3 class="text-lg font-bold text-slate-900">Delete Submission?</h3>
+            <p class="text-sm text-slate-600 mt-2">Deleting this record will also allow the student to retake the exam with the same email.</p>
+            <div class="flex justify-end gap-2 mt-6">
+              <button onclick="app.closeModal()" class="px-4 py-2 rounded-xl border border-slate-300 text-sm font-semibold text-slate-700">Cancel</button>
+              <button onclick="app.executeDeleteSubmission('${subId}')" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold">Delete</button>
+            </div>
+          </div>
+        `, 'max-w-md');
+      },
+
+      async executeDeleteSubmission(subId) {
+        closeModal();
+        await deleteSubmissionFromDb(subId);
+        showToast('Submission deleted.', 'info');
+      },
+
+      // --- Exam Builder Modal ---
+      openExamEditor(examId = null) {
+        if (examId) {
+          const existing = state.exams.find(e => e.id === examId);
+          state.editingExam = structuredClone(existing);
+        } else {
+          state.editingExam = {
+            id: generateId('exam'),
+            title: '',
+            code: `EX${Math.floor(100 + Math.random() * 900)}`,
+            subject: '',
+            description: '',
+            timerMinutes: 10,
+            passingScore: 70,
+            showResults: true,
+            active: true,
+            createdAt: Date.now(),
+            questions: [
+              {
+                id: generateId('q'),
+                type: 'mcq',
+                text: '',
+                image: '',
+                options: ['', '', '', ''],
+                correctAnswer: '',
+                points: 2
+              }
+            ]
+          };
+        }
+        this.renderExamEditorModal();
+      },
+
+      renderExamEditorModal() {
+        const ex = state.editingExam;
+        openModal(`
+          <div class="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+            <h3 class="text-lg font-bold text-slate-900">${ex.title ? 'Edit Exam' : 'Create New Exam'}</h3>
+            <button onclick="app.closeModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700"><i data-lucide="x" class="w-5 h-5"></i></button>
+          </div>
+
+          <div class="p-6 overflow-y-auto space-y-6 flex-1">
+            <!-- Exam Metadata -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div class="sm:col-span-2">
+                <label class="block text-xs font-bold uppercase text-slate-500 mb-1">Exam Title *</label>
+                <input type="text" value="${escapeHtml(ex.title)}" oninput="app.updateDraftField('title', this.value)" placeholder="e.g. Midterm World History"
+                  class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none" />
+              </div>
+              <div>
+                <label class="block text-xs font-bold uppercase text-slate-500 mb-1">Exam Code *</label>
+                <input type="text" value="${escapeHtml(ex.code)}" oninput="app.updateDraftField('code', this.value.toUpperCase())" placeholder="e.g. HIS101"
+                  class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm font-mono uppercase focus:ring-2 focus:ring-indigo-500 focus:outline-none" />
+              </div>
+              <div>
+                <label class="block text-xs font-bold uppercase text-slate-500 mb-1">Subject</label>
+                <input type="text" value="${escapeHtml(ex.subject || '')}" oninput="app.updateDraftField('subject', this.value)" placeholder="e.g. History"
+                  class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none" />
+              </div>
+              <div>
+                <label class="block text-xs font-bold uppercase text-slate-500 mb-1">Timer (Minutes) *</label>
+                <input type="number" min="1" max="180" value="${ex.timerMinutes}" oninput="app.updateDraftField('timerMinutes', Number(this.value))"
+                  class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none" />
+              </div>
+              <div>
+                <label class="block text-xs font-bold uppercase text-slate-500 mb-1">Passing Score (%)</label>
+                <input type="number" min="0" max="100" value="${ex.passingScore}" oninput="app.updateDraftField('passingScore', Number(this.value))"
+                  class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none" />
+              </div>
+              <div class="sm:col-span-2">
+                <label class="block text-xs font-bold uppercase text-slate-500 mb-1">Description</label>
+                <textarea rows="2" oninput="app.updateDraftField('description', this.value)" placeholder="Brief instructions or topics covered..."
+                  class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none">${escapeHtml(ex.description || '')}</textarea>
+              </div>
+              <div class="sm:col-span-2 flex items-center gap-2">
+                <input id="draft-show-results" type="checkbox" ${ex.showResults ? 'checked' : ''} onchange="app.updateDraftField('showResults', this.checked)"
+                  class="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500" />
+                <label for="draft-show-results" class="text-sm font-medium text-slate-700">Show score & answer review to student immediately after submission</label>
+              </div>
+            </div>
+
+            <!-- Questions List -->
+            <div class="border-t border-slate-200 pt-5">
+              <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <h4 class="text-sm font-bold text-slate-900">Questions (${ex.questions.length})</h4>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-bold transition">
+                    <i data-lucide="images" class="w-3.5 h-3.5"></i> Bulk Upload Photo Questions
+                    <input type="file" accept="image/*" multiple onchange="app.bulkAddPhotoQuestions(this)" class="hidden" />
+                  </label>
+                  <button onclick="app.addDraftQuestion()" class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition">
+                    <i data-lucide="plus" class="w-3.5 h-3.5"></i> Add Question
+                  </button>
+                </div>
+              </div>
+
+              <div class="space-y-4">
+                ${ex.questions.map((q, idx) => `
+                  <div class="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-xs font-bold text-indigo-600">Question ${idx + 1}</span>
+                      <div class="flex items-center gap-2">
+                        <select onchange="app.updateDraftQuestionType(${idx}, this.value)" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold">
+                          <option value="mcq" ${q.type === 'mcq' ? 'selected' : ''}>Multiple Choice</option>
+                          <option value="tf" ${q.type === 'tf' ? 'selected' : ''}>True / False</option>
+                          <option value="short" ${q.type === 'short' ? 'selected' : ''}>Short Answer</option>
+                        </select>
+                        <input type="number" min="1" max="50" value="${q.points}" oninput="app.updateDraftQuestionField(${idx}, 'points', Number(this.value))"
+                          class="w-16 px-2 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-center" title="Points" />
+                        <span class="text-xs text-slate-500">pts</span>
+                        <button onclick="app.removeDraftQuestion(${idx})" class="p-1 text-slate-400 hover:text-rose-600"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                      </div>
+                    </div>
+
+                    <input type="text" value="${escapeHtml(q.text || '')}" oninput="app.updateDraftQuestionField(${idx}, 'text', this.value)" placeholder="Enter question prompt (optional if you upload a photo)..."
+                      class="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+
+                    <!-- Question Photo Upload / Preview -->
+                    <div class="p-3 rounded-lg border border-dashed border-slate-300 bg-white space-y-2.5">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <label class="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition shrink-0">
+                          <i data-lucide="image-plus" class="w-3.5 h-3.5"></i> ${q.image ? 'Replace Photo' : 'Upload Photo'}
+                          <input type="file" accept="image/*" onchange="app.handleQuestionPhotoUpload(${idx}, this)" class="hidden" />
+                        </label>
+                        <input type="url" value="${q.image && !String(q.image).startsWith('data:') ? escapeHtml(q.image) : ''}"
+                          onchange="app.updateDraftQuestionImageUrl(${idx}, this.value)"
+                          placeholder="Or paste an image URL (https://...)"
+                          class="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                        ${q.image ? `
+                          <button type="button" onclick="app.removeDraftQuestionPhoto(${idx})"
+                            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-semibold transition shrink-0">
+                            <i data-lucide="x" class="w-3.5 h-3.5"></i> Remove
+                          </button>
+                        ` : ''}
+                      </div>
+                      ${q.image ? `
+                        <div class="pt-1">
+                          <img src="${escapeHtml(q.image)}" alt="Question ${idx + 1} preview"
+                            onclick="app.openImageZoom(this.src)"
+                            class="max-h-44 max-w-full rounded-lg border border-slate-200 object-contain cursor-zoom-in bg-slate-50" />
+                        </div>
+                      ` : ''}
+                    </div>
+
+                    ${q.type === 'mcq' ? `
+                      <div class="space-y-2">
+                        <div class="text-xs font-semibold text-slate-500">Options (select radio for correct answer):</div>
+                        ${q.options.map((opt, oi) => `
+                          <div class="flex items-center gap-2">
+                            <input type="radio" name="correct_${idx}" ${q.correctAnswer === opt && opt !== '' ? 'checked' : ''}
+                              onchange="app.updateDraftQuestionField(${idx}, 'correctAnswer', state.editingExam.questions[${idx}].options[${oi}])"
+                              class="w-4 h-4 text-emerald-600" />
+                            <input type="text" value="${escapeHtml(opt)}" oninput="app.updateDraftOption(${idx}, ${oi}, this.value)" placeholder="Option ${oi + 1}"
+                              class="flex-1 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm" />
+                          </div>
+                        `).join('')}
+                      </div>
+                    ` : q.type === 'tf' ? `
+                      <div class="flex items-center gap-4 text-sm">
+                        <span class="text-xs font-semibold text-slate-500">Correct Answer:</span>
+                        <label class="flex items-center gap-1.5 cursor-pointer">
+                          <input type="radio" name="tf_${idx}" value="True" ${q.correctAnswer === 'True' ? 'checked' : ''} onchange="app.updateDraftQuestionField(${idx}, 'correctAnswer', 'True')" /> True
+                        </label>
+                        <label class="flex items-center gap-1.5 cursor-pointer">
+                          <input type="radio" name="tf_${idx}" value="False" ${q.correctAnswer === 'False' ? 'checked' : ''} onchange="app.updateDraftQuestionField(${idx}, 'correctAnswer', 'False')" /> False
+                        </label>
+                      </div>
+                    ` : `
+                      <div>
+                        <label class="block text-xs font-semibold text-slate-500 mb-1">Expected Answer (for auto-grading, case-insensitive):</label>
+                        <input type="text" value="${escapeHtml(q.correctAnswer)}" oninput="app.updateDraftQuestionField(${idx}, 'correctAnswer', this.value)" placeholder="Expected short answer..."
+                          class="w-full px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-sm" />
+                      </div>
+                    `}
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          </div>
+
+          <div class="px-6 py-4 border-t border-slate-200 bg-slate-50 flex justify-end gap-2.5">
+            <button onclick="app.closeModal()" class="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50">Cancel</button>
+            <button onclick="app.saveDraftExam()" class="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold shadow-xs">Save Exam</button>
+          </div>
+        `, 'max-w-3xl');
+      },
+
+      updateDraftField(field, val) {
+        if (state.editingExam) state.editingExam[field] = val;
+      },
+
+      updateDraftQuestionField(qIdx, field, val) {
+        if (state.editingExam?.questions[qIdx]) {
+          state.editingExam.questions[qIdx][field] = val;
+        }
+      },
+
+      updateDraftQuestionType(qIdx, newType) {
+        const q = state.editingExam?.questions[qIdx];
+        if (!q) return;
+        q.type = newType;
+        if (newType === 'tf') {
+          q.options = ['True', 'False'];
+          q.correctAnswer = 'True';
+        } else if (newType === 'mcq') {
+          q.options = ['', '', '', ''];
+          q.correctAnswer = '';
+        } else {
+          q.options = [];
+          q.correctAnswer = '';
+        }
+        this.renderExamEditorModal();
+      },
+
+      updateDraftOption(qIdx, oIdx, val) {
+        const q = state.editingExam?.questions[qIdx];
+        if (!q) return;
+        const oldVal = q.options[oIdx];
+        q.options[oIdx] = val;
+        if (q.correctAnswer === oldVal) q.correctAnswer = val;
+      },
+
+      addDraftQuestion() {
+        state.editingExam.questions.push({
+          id: generateId('q'),
+          type: 'mcq',
+          text: '',
+          image: '',
+          options: ['', '', '', ''],
+          correctAnswer: '',
+          points: 2
+        });
+        this.renderExamEditorModal();
+      },
+
+      async handleQuestionPhotoUpload(qIdx, inputEl) {
+        const file = inputEl?.files?.[0];
+        if (!file || !state.editingExam?.questions[qIdx]) return;
+        try {
+          const dataUrl = await compressImageFile(file);
+          state.editingExam.questions[qIdx].image = dataUrl;
+          this.renderExamEditorModal();
+          showToast('Photo added to question!', 'success');
+        } catch (err) {
+          showToast(err.message || 'Could not load image.', 'error');
+        }
+      },
+
+      async bulkAddPhotoQuestions(inputEl) {
+        const files = Array.from(inputEl?.files || []);
+        if (!files.length || !state.editingExam) return;
+        let added = 0;
+        const firstQ = state.editingExam.questions[0];
+        const replaceEmptyFirst =
+          state.editingExam.questions.length === 1 &&
+          !firstQ.text.trim() &&
+          !firstQ.image &&
+          firstQ.options.every(o => !o.trim());
+        if (replaceEmptyFirst) {
+          state.editingExam.questions = [];
+        }
+        for (const file of files) {
+          try {
+            const dataUrl = await compressImageFile(file);
+            state.editingExam.questions.push({
+              id: generateId('q'),
+              type: 'mcq',
+              text: '',
+              image: dataUrl,
+              options: ['A', 'B', 'C', 'D'],
+              correctAnswer: '',
+              points: 2
+            });
+            added += 1;
+          } catch (err) {
+            console.warn('Skipped invalid image:', file.name, err);
+          }
+        }
+        if (state.editingExam.questions.length === 0) {
+          state.editingExam.questions.push({
+            id: generateId('q'),
+            type: 'mcq',
+            text: '',
+            image: '',
+            options: ['', '', '', ''],
+            correctAnswer: '',
+            points: 2
+          });
+        }
+        this.renderExamEditorModal();
+        if (added > 0) {
+          showToast(`Added ${added} photo ${added === 1 ? 'question' : 'questions'}! Select the correct answer for each.`, 'success');
+        } else {
+          showToast('No valid image files were found.', 'error');
+        }
+      },
+
+      updateDraftQuestionImageUrl(qIdx, url) {
+        if (!state.editingExam?.questions[qIdx]) return;
+        state.editingExam.questions[qIdx].image = (url || '').trim();
+        this.renderExamEditorModal();
+      },
+
+      removeDraftQuestionPhoto(qIdx) {
+        if (!state.editingExam?.questions[qIdx]) return;
+        state.editingExam.questions[qIdx].image = '';
+        this.renderExamEditorModal();
+      },
+
+      removeDraftQuestion(qIdx) {
+        if (state.editingExam.questions.length <= 1) {
+          showToast('An exam must have at least 1 question.', 'warning');
+          return;
+        }
+        state.editingExam.questions.splice(qIdx, 1);
+        this.renderExamEditorModal();
+      },
+
+      async saveDraftExam() {
+        const ex = state.editingExam;
+        if (!ex.title.trim()) {
+          showToast('Exam Title is required.', 'error');
+          return;
+        }
+        if (!ex.code.trim()) {
+          showToast('Exam Code is required.', 'error');
+          return;
+        }
+        for (let i = 0; i < ex.questions.length; i++) {
+          const hasText = Boolean((ex.questions[i].text || '').trim());
+          const hasImage = Boolean((ex.questions[i].image || '').trim());
+          if (!hasText && !hasImage) {
+            showToast(`Question ${i + 1} needs either text or a photo.`, 'error');
+            return;
+          }
+        }
+        await saveExamToDb(ex);
+        closeModal();
+        showToast(`Exam "${ex.title}" saved!`, 'success');
+      },
+
+      // --- Submission Detail & Manual Grading Modal ---
+      openSubmissionDetail(subId) {
+        const sub = state.submissions.find(s => s.id === subId);
+        if (!sub) return;
+        const exam = state.exams.find(e => e.id === sub.examId);
+        const questions = exam ? exam.questions : Object.keys(sub.answers || {}).map((k, i) => ({
+          id: k, text: `Question ${i + 1}`, points: 1, correctAnswer: '—', type: 'short'
+        }));
+
+        openModal(`
+          <div class="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+            <div>
+              <h3 class="text-lg font-bold text-slate-900">${escapeHtml(sub.studentName)}</h3>
+              <p class="text-xs text-slate-500">
+                ${escapeHtml(sub.studentEmail)} • Section: <strong class="text-slate-700">${escapeHtml(sub.studentSection || '—')}</strong> • ${escapeHtml(sub.examTitle)}
+              </p>
+              <p class="text-xs text-indigo-600 mt-0.5">Exam Code: <strong class="font-mono">${escapeHtml(sub.enteredExamCode || sub.examCode || '—')}</strong></p>
+            </div>
+            <button onclick="app.closeModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700"><i data-lucide="x" class="w-5 h-5"></i></button>
+          </div>
+
+          <div class="p-6 overflow-y-auto space-y-4 flex-1">
+            <div class="flex flex-wrap items-center justify-between gap-2 p-3.5 rounded-xl bg-indigo-50 border border-indigo-100 text-sm">
+              <span>Current Score: <strong>${sub.earnedPoints}/${sub.totalPoints} (${sub.percentage}%)</strong></span>
+              <span>Time Taken: <strong class="font-mono">${formatTime(sub.timeTakenSeconds)}</strong></span>
+            </div>
+
+            ${questions.map((q, i) => {
+              const ans = sub.answers?.[q.id] || '(No answer)';
+              const currentPts = sub.questionScores?.[q.id] ?? 0;
+              return `
+                <div class="p-4 rounded-xl border border-slate-200 space-y-2">
+                  <div class="flex items-start justify-between gap-3">
+                    <div class="text-sm font-bold text-slate-900">${i + 1}. ${escapeHtml(q.text || '(Photo Question)')}</div>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                      <input type="number" min="0" max="${q.points}" step="0.5" value="${currentPts}"
+                        data-grade-qid="${q.id}"
+                        class="grade-override-input w-16 px-2 py-1 rounded-lg border border-slate-300 text-xs font-bold text-center" />
+                      <span class="text-xs text-slate-500">/ ${q.points} pts</span>
+                    </div>
+                  </div>
+                  ${q.image ? `
+                    <div>
+                      <img src="${escapeHtml(q.image)}" alt="Question ${i + 1} photo"
+                        onclick="app.openImageZoom(this.src)"
+                        class="max-h-40 max-w-full rounded-lg border border-slate-200 bg-white object-contain cursor-zoom-in" />
+                    </div>
+                  ` : ''}
+                  <div class="text-xs sm:text-sm bg-slate-50 p-2.5 rounded-lg">
+                    <span class="text-slate-500">Student Answer:</span> <strong class="text-slate-900">${escapeHtml(ans)}</strong>
+                  </div>
+                  <div class="text-xs text-emerald-700">Expected: <strong>${escapeHtml(q.correctAnswer)}</strong></div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+
+          <div class="px-6 py-4 border-t border-slate-200 bg-slate-50 flex justify-end gap-2.5">
+            <button onclick="app.closeModal()" class="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold">Close</button>
+            <button onclick="app.saveManualGrades('${sub.id}')" class="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold shadow-xs">Save Grade Overrides</button>
+          </div>
+        `, 'max-w-2xl');
+      },
+
+      async saveManualGrades(subId) {
+        const sub = state.submissions.find(s => s.id === subId);
+        if (!sub) return;
+        const exam = state.exams.find(e => e.id === sub.examId);
+        const inputs = document.querySelectorAll('.grade-override-input');
+        const newScores = { ...(sub.questionScores || {}) };
+        let earned = 0;
+
+        inputs.forEach(inp => {
+          const qid = inp.getAttribute('data-grade-qid');
+          const val = Math.max(0, Number(inp.value) || 0);
+          newScores[qid] = val;
+          earned += val;
+        });
+
+        const total = sub.totalPoints || 1;
+        const pct = Math.round((earned / total) * 100);
+        const passingScore = exam ? exam.passingScore : 60;
+
+        const updated = {
+          ...sub,
+          questionScores: newScores,
+          earnedPoints: earned,
+          percentage: pct,
+          passed: pct >= passingScore
+        };
+
+        await saveSubmissionToDb(updated);
+        closeModal();
+        showToast('Grades updated successfully!', 'success');
+      },
+
+      // --- Google Sheets Export & Webhook Workflows ---
+      buildExportRows() {
+        const filtered = getFilteredSubmissions();
+        const headers = ['Student Name', 'Email', 'Section', 'Exam Code', 'Exam Title', 'Score', 'Total Points', 'Percentage (%)', 'Result', 'Time Taken', 'Submitted At', 'Answers Summary'];
+        const rows = filtered.map(s => {
+          const ansSummary = Object.entries(s.answers || {})
+            .map(([k, v], idx) => `Q${idx + 1}: ${v}`)
+            .join(' | ');
+          return [
+            s.studentName || '',
+            s.studentEmail || '',
+            s.studentSection || '',
+            s.enteredExamCode || s.examCode || '',
+            s.examTitle || '',
+            s.earnedPoints ?? 0,
+            s.totalPoints ?? 0,
+            s.percentage ?? 0,
+            s.passed ? 'PASSED' : 'FAILED',
+            formatTime(s.timeTakenSeconds),
+            formatDate(s.submittedAt),
+            ansSummary
+          ];
+        });
+        return { headers, rows };
+      },
+
+      exportCsvForSheets() {
+        const { headers, rows } = this.buildExportRows();
+        if (rows.length === 0) {
+          showToast('No responses to export.', 'warning');
+          return;
+        }
+        const escapeCsv = (val) => `"${String(val).replace(/"/g, '""')}"`;
+        const csvLines = [
+          headers.map(escapeCsv).join(','),
+          ...rows.map(r => r.map(escapeCsv).join(','))
+        ];
+        // Add UTF-8 BOM for seamless Google Sheets & Excel import
+        const blob = new Blob(['\uFEFF' + csvLines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `ExamFlow_Responses_${new Date().toISOString().slice(0, 10)}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        showToast(`Exported ${rows.length} responses as CSV for Google Sheets!`, 'success');
+      },
+
+      copyAndOpenGoogleSheet() {
+        const { headers, rows } = this.buildExportRows();
+        if (rows.length === 0) {
+          showToast('No responses to copy.', 'warning');
+          return;
+        }
+        const tsv = [
+          headers.join('\t'),
+          ...rows.map(r => r.map(v => String(v).replace(/\t|\n|\r/g, ' ')).join('\t'))
+        ].join('\n');
+
+        copyToClipboard(tsv);
+        showToast('Copied table! Paste (Ctrl+V / Cmd+V) into your new Google Sheet.', 'success');
+        window.open('https://sheets.new', '_blank', 'noopener,noreferrer');
+      },
+
+      openWebhookModal() {
+        const appsScriptCode = `function doPost(e) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  var data = JSON.parse(e.postData.contents);
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(["Timestamp", "Student Name", "Email", "Section", "Exam", "Exam Code", "Score", "Total", "Percentage", "Result", "Time (sec)"]);
+  }
+  sheet.appendRow([
+    new Date(data.submittedAt || Date.now()),
+    data.studentName,
+    data.studentEmail,
+    data.studentSection || "",
+    data.examTitle,
+    data.enteredExamCode || data.examCode || "",
+    data.earnedPoints,
+    data.totalPoints,
+    data.percentage + "%",
+    data.passed ? "PASSED" : "FAILED",
+    data.timeTakenSeconds
+  ]);
+  return ContentService.createTextOutput("OK");
+}`;
+
+        openModal(`
+          <div class="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+            <div class="flex items-center gap-2">
+              <i data-lucide="webhook" class="w-5 h-5 text-emerald-600"></i>
+              <h3 class="text-lg font-bold text-slate-900">Live Google Sheets Auto-Sync</h3>
+            </div>
+            <button onclick="app.closeModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700"><i data-lucide="x" class="w-5 h-5"></i></button>
+          </div>
+
+          <div class="p-6 overflow-y-auto space-y-5 flex-1">
+            <div>
+              <label class="block text-xs font-bold uppercase text-slate-500 mb-1.5">Google Apps Script Web App URL</label>
+              <div class="flex gap-2">
+                <input id="webhook-url-input" type="url" value="${escapeHtml(state.settings.webhookUrl || '')}"
+                  placeholder="https://script.google.com/macros/s/.../exec"
+                  class="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+                <button onclick="app.saveWebhookUrl()" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold shrink-0">
+                  Save URL
+                </button>
+              </div>
+              <p class="text-xs text-slate-500 mt-1">Every new student submission will automatically be appended as a new row in your Google Sheet.</p>
+            </div>
+
+            <div class="bg-slate-50 rounded-xl border border-slate-200 p-4 space-y-2 text-xs sm:text-sm text-slate-700">
+              <div class="font-bold text-slate-900">4-Step Setup Instructions:</div>
+              <ol class="list-decimal pl-5 space-y-1">
+                <li>Open a Google Sheet and go to <strong>Extensions → Apps Script</strong>.</li>
+                <li>Replace the default code with the script below and click <strong>Save</strong>.</li>
+                <li>Click <strong>Deploy → New deployment → Web app</strong>. Set "Who has access" to <strong>Anyone</strong>.</li>
+                <li>Copy the generated Web App URL and paste it into the field above.</li>
+              </ol>
+            </div>
+
+            <div>
+              <div class="flex items-center justify-between mb-1.5">
+                <span class="text-xs font-bold uppercase text-slate-500">Google Apps Script (doPost)</span>
+                <button onclick="app.copyAppsScript()" class="text-xs font-semibold text-indigo-600 hover:underline flex items-center gap-1">
+                  <i data-lucide="copy" class="w-3.5 h-3.5"></i> Copy Script
+                </button>
+              </div>
+              <pre id="apps-script-code" class="bg-slate-900 text-emerald-300 p-4 rounded-xl text-xs overflow-x-auto font-mono leading-relaxed">${escapeHtml(appsScriptCode)}</pre>
+            </div>
+          </div>
+        `, 'max-w-2xl');
+      },
+
+      copyAppsScript() {
+        const code = document.getElementById('apps-script-code')?.textContent || '';
+        copyToClipboard(code);
+        showToast('Google Apps Script copied to clipboard!', 'success');
+      },
+
+      async saveWebhookUrl() {
+        const url = (document.getElementById('webhook-url-input')?.value || '').trim();
+        await saveSettingsToDb({ webhookUrl: url });
+        closeModal();
+        showToast(url ? 'Live Google Sheets Auto-Sync enabled!' : 'Webhook URL cleared.', 'success');
+        render();
+      },
+
+      async updatePasscode(e) {
+        e.preventDefault();
+        const val = (document.getElementById('new-passcode-input')?.value || '').trim();
+        if (val.length < 4) {
+          showToast('Passcode must be at least 4 characters.', 'error');
+          return;
+        }
+        await saveSettingsToDb({ passcode: val });
+        showToast('Teacher passcode updated!', 'success');
+      },
+
+      downloadPublishedHtml() {
+        const clone = document.documentElement.cloneNode(true);
+
+        // Remove Tailwind runtime-injected style tags (keep only our base styles)
+        clone.querySelectorAll('head style').forEach(st => {
+          if (st.id !== 'examflow-base-styles') st.remove();
+        });
+
+        // Reset dynamic UI containers so published file always opens cleanly in Student Portal
+        const loadingEl = clone.querySelector('#loading-view');
+        if (loadingEl) loadingEl.classList.remove('hidden');
+
+        const viewEl = clone.querySelector('#view-container');
+        if (viewEl) {
+          viewEl.innerHTML = '';
+          viewEl.classList.add('hidden');
+        }
+
+        const modalBg = clone.querySelector('#modal-backdrop');
+        if (modalBg) {
+          modalBg.classList.add('hidden');
+          modalBg.classList.remove('flex');
+        }
+        const modalContent = clone.querySelector('#modal-content');
+        if (modalContent) modalContent.innerHTML = '';
+
+        const toastEl = clone.querySelector('#toast-container');
+        if (toastEl) toastEl.innerHTML = '';
+
+        const lightbox = clone.querySelector('#image-lightbox');
+        if (lightbox) {
+          lightbox.classList.add('hidden');
+          lightbox.classList.remove('flex');
+        }
+        const lightboxImg = clone.querySelector('#image-lightbox-img');
+        if (lightboxImg) lightboxImg.removeAttribute('src');
+
+        // Reset header buttons to Student Portal active state
+        const studentBtn = clone.querySelector('#nav-student-btn');
+        const teacherBtn = clone.querySelector('#nav-teacher-btn');
+        if (studentBtn) {
+          studentBtn.className = 'flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-sm font-semibold transition-all bg-white text-indigo-600 shadow-sm';
+        }
+        if (teacherBtn) {
+          teacherBtn.className = 'flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-sm font-semibold transition-all text-slate-600 hover:text-slate-900';
+        }
+
+        // Embed current exams (with photos) and settings directly into the HTML
+        const dataScript = clone.querySelector('#examflow-published-data');
+        const publishedPayload = {
+          publishedAt: Date.now(),
+          exams: state.exams,
+          settings: state.settings
+        };
+        const closeTagPattern = new RegExp('<' + '/script>', 'gi');
+        const safeJson = JSON.stringify(publishedPayload).replace(closeTagPattern, '<\\' + '/script>');
+        if (dataScript) {
+          dataScript.textContent = '\n    window.__EXAMFLOW_PUBLISHED_DATA__ = ' + safeJson + ';\n  ';
+        }
+
+        const fullHtml = '<!DOCTYPE html>\n' + clone.outerHTML;
+        const blob = new Blob([fullHtml], { type: 'text/html;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'index.html';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        showToast('Downloaded index.html with all exams & photos! Upload it to publish.', 'success');
+      },
+
+      openImageZoom,
+      closeImageZoom,
+      closeModal
+    };
+
+    // Expose state for inline radio handler in exam editor
+    window.state = state;
+
+    // Initialize App on Load
+    window.addEventListener('DOMContentLoaded', () => {
+      lucide.createIcons();
+      initDataLayer();
+    });
+  </script>
+
+
+</body></html>
