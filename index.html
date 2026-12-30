@@ -27,13 +27,22 @@
           score: Number(submission.earnedPoints) || 0,
           percentage: Number(submission.percentage) || 0,
           completion_time: formatTime(submission.timeTakenSeconds),
+          submission_id: submission.id,
+          exam_id: submission.examId || '',
+          student_section: submission.studentSection || '',
+          submitted_at: new Date(Number(submission.submittedAt) || Date.now()).toISOString(),
           answers: {
             submissionId: submission.id,
+            examId: submission.examId || '',
             examTitle: submission.examTitle || '',
+            examCode: submission.examCode || '',
+            enteredExamCode: submission.enteredExamCode || '',
+            studentEmail: submission.studentEmail || '',
             section: submission.studentSection || '',
             totalPoints: Number(submission.totalPoints) || 0,
             passed: Boolean(submission.passed),
             timeTakenSeconds: Number(submission.timeTakenSeconds) || 0,
+            submittedAt: Number(submission.submittedAt) || Date.now(),
             responses: submission.answers || {},
             questionScores: submission.questionScores || {}
           }
@@ -44,6 +53,48 @@
         const errText = await response.text().catch(() => '');
         throw new Error(`Supabase insert failed (${response.status}): ${errText}`);
       }
+    }
+
+    // Load cloud submissions for the teacher dashboard.
+    // Requires the SQL setup below to grant SELECT to the anon role.
+    async function loadSubmissionsFromSupabase() {
+      if (!SUPABASE_URL || !SUPABASE_PUBLISHABLE_KEY) {
+        throw new Error('Supabase configuration is missing.');
+      }
+      const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}?select=*&order=created_at.desc`;
+      const response = await fetch(url, {
+        method: 'GET',
+        headers: {
+          'apikey': SUPABASE_PUBLISHABLE_KEY,
+          'Authorization': `Bearer ${SUPABASE_PUBLISHABLE_KEY}`
+        }
+      });
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        throw new Error(`Supabase read failed (${response.status}): ${errText}`);
+      }
+      const rows = await response.json();
+      return rows.map(row => {
+        const a = row.answers || {};
+        return {
+          id: row.submission_id || a.submissionId || String(row.id),
+          examId: row.exam_id || a.examId || '',
+          examTitle: a.examTitle || '',
+          examCode: a.examCode || row.exam_code || '',
+          enteredExamCode: a.enteredExamCode || row.exam_code || '',
+          studentName: row.student_name || '',
+          studentEmail: row.student_email || a.studentEmail || '',
+          studentSection: row.student_section || a.section || '',
+          answers: a.responses || {},
+          questionScores: a.questionScores || {},
+          earnedPoints: Number(row.score) || 0,
+          totalPoints: Number(a.totalPoints) || 0,
+          percentage: Number(row.percentage) || 0,
+          passed: Boolean(a.passed),
+          timeTakenSeconds: Number(a.timeTakenSeconds) || 0,
+          submittedAt: Number(a.submittedAt) || (row.submitted_at ? Date.parse(row.submitted_at) : Date.parse(row.created_at)) || 0
+        };
+      });
     }
 
     // =========================================================================
@@ -1896,8 +1947,28 @@
           state.teacherUnlocked = true;
           showToast('Welcome to the Teacher Dashboard!', 'success');
           render();
+          loadSubmissionsFromSupabase().then(cloudSubs => {
+            state.submissions = cloudSubs;
+            render();
+            showToast(`Loaded ${cloudSubs.length} cloud submission(s) from Supabase.`, 'success');
+          }).catch(err => {
+            console.error('Supabase teacher dashboard load error:', err);
+            showToast('Could not load Supabase results. Check table columns and RLS policies.', 'warning');
+          });
         } else {
           showToast('Incorrect passcode. Please try again.', 'error');
+        }
+      },
+
+      async refreshSupabaseSubmissions() {
+        try {
+          const cloudSubs = await loadSubmissionsFromSupabase();
+          state.submissions = cloudSubs;
+          render();
+          showToast(`Refreshed ${cloudSubs.length} cloud submission(s).`, 'success');
+        } catch (err) {
+          console.error(err);
+          showToast('Supabase refresh failed. Check database setup and policies.', 'error');
         }
       },
 
